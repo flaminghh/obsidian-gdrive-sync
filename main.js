@@ -26,6 +26,8 @@ const MAX_SYNC_LOGS = 200;
 const DRIVE_ROOT = { id: 'root', name: 'My Drive' };
 const DEFAULT_REDIRECT_URI = 'https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html';
 const FOLDER_CHECK_MS = 5 * 60_000;
+const FOCUS_SYNC_COOLDOWN_MS = 30_000;
+const SELF_WRITE_GRACE_MS = 4_000;
 const OAUTH_TIMEOUT_MS = 300_000;
 const SCOPE = 'https://www.googleapis.com/auth/drive';
 const FILES_API = 'https://www.googleapis.com/drive/v3/files';
@@ -58,7 +60,11 @@ const DEFAULT_SETTINGS = {
   oauthClientSecret: '',
   keepHistory: true,
   historyFolder: '_history',
-  autoSyncMinutes: 2,
+  syncOnStartup: true,
+  syncOnFocus: true,
+  syncOnModify: true,
+  modifyDebounceSeconds: 5,
+  autoSyncMinutes: 0,
   syncConfig: false,
   autoLoadImages: true,
 };
@@ -1692,9 +1698,7 @@ class SyncLogModal extends Modal {
     statusLine.createEl('strong', { text: 'Status: ' });
     const modeDesc = scope ? (scope.syncMode === 'notes' ? 'Lightweight' : 'All files') : '';
     const cfgDesc = this.plugin.settings.syncConfig ? 'Plugins & settings' : '';
-    const autoDesc = this.plugin.settings.autoSyncMinutes > 0
-      ? `Auto-sync every ${this.plugin.settings.autoSyncMinutes} min`
-      : 'Auto-sync paused';
+    const autoDesc = this.plugin.autoSyncSummary();
     const lastDesc = this.plugin.lastSyncedAt ? `Last sync ${formatLogTime(this.plugin.lastSyncedAt)}` : 'Not synced yet';
     statusLine.appendText([modeDesc, cfgDesc, autoDesc, lastDesc].filter(Boolean).join(' · '));
 
@@ -1852,14 +1856,60 @@ class DriveSettingTab extends PluginSettingTab {
       .addButton(b => b.setButtonText('Change folder/mode').setDisabled(!scope).onClick(() => this.plugin.localRootDialog()));
 
     new Setting(containerEl)
-      .setName('Auto-sync interval')
-      .setDesc('Uses Google Drive Changes API to poll only cloud modifications.')
+      .setName('Auto-push local edits (on modify)')
+      .setDesc('Event-driven upload: only syncs when you edit, create, or rename a file—pushes changed files automatically after you pause typing (zero idle requests).')
+      .addToggle(t => t
+        .setValue(this.plugin.settings.syncOnModify !== false)
+        .onChange(async val => {
+          this.plugin.settings.syncOnModify = val;
+          await this.plugin.persistSettings();
+          this.plugin.updateStatusBar();
+        }));
+
+    new Setting(containerEl)
+      .setName('Edit sync delay')
+      .setDesc('Wait time after your last keystroke before auto-pushing modified files.')
       .addDropdown(dd => {
-        dd.addOption('0', 'Off (manual only)');
-        dd.addOption('1', 'Every 1 minute');
-        dd.addOption('2', 'Every 2 minutes (recommended)');
+        dd.addOption('3', '3 seconds');
+        dd.addOption('5', '5 seconds (recommended)');
+        dd.addOption('10', '10 seconds');
+        dd.addOption('30', '30 seconds');
+        dd.setValue(String(this.plugin.settings.modifyDebounceSeconds || 5));
+        dd.onChange(async val => {
+          this.plugin.settings.modifyDebounceSeconds = Number(val) || 5;
+          await this.plugin.persistSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('Sync on startup')
+      .setDesc('Automatically runs one incremental sync when Obsidian opens.')
+      .addToggle(t => t
+        .setValue(this.plugin.settings.syncOnStartup !== false)
+        .onChange(async val => {
+          this.plugin.settings.syncOnStartup = val;
+          await this.plugin.persistSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('Sync on app resume / window focus')
+      .setDesc('Automatically pulls cloud changes when switching back to Obsidian from the background (30-second cooldown).')
+      .addToggle(t => t
+        .setValue(this.plugin.settings.syncOnFocus !== false)
+        .onChange(async val => {
+          this.plugin.settings.syncOnFocus = val;
+          await this.plugin.persistSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('Background poll interval')
+      .setDesc('Optional periodic Changes API check while Obsidian stays open continuously. Can be left Off when event-driven edit push and resume sync are enabled.')
+      .addDropdown(dd => {
+        dd.addOption('0', 'Off (recommended with event-driven sync)');
+        dd.addOption('2', 'Every 2 minutes');
         dd.addOption('5', 'Every 5 minutes');
         dd.addOption('10', 'Every 10 minutes');
+        dd.addOption('30', 'Every 30 minutes');
         dd.setValue(String(this.plugin.settings.autoSyncMinutes));
         dd.onChange(async val => {
           this.plugin.settings.autoSyncMinutes = Number(val) || 0;
@@ -2130,7 +2180,7 @@ class DriveView extends ItemView {
 }
 
 // ---------------------------------------------------------------------------
-// Main Plugin Class: DriveOnClick v3.6.1
+// Main Plugin Class: DriveOnClick v3.7.0
 // ---------------------------------------------------------------------------
 
 class DriveOnClick extends Plugin {
@@ -2155,6 +2205,11 @@ class DriveOnClick extends Plugin {
     this.cloudFolderPending = new Map();
     this.cloudIndexSaveTimer = null;
     this.startupSyncTimer = null;
+    this.modifyDebounceTimer = null;
+    this.focusSyncTimer = null;
+    this.lastFocusSyncAt = 0;
+    this.dirtyPaths = new Set();
+    this.selfWritingPaths = new Map();
     this._origOpenLinkText = null;
 
     const rawData = (await this.loadData()) || {};
@@ -2208,7 +2263,6 @@ class DriveOnClick extends Plugin {
 
     this.installOnDemandLinkHook();
     this.registerEvent(this.app.vault.on('delete', file => this.detachLocal(file.path)));
-    this.registerEvent(this.app.vault.on('rename', (_file, previousPath) => this.detachLocal(previousPath)));
     if (typeof this.app.workspace.on === 'function') {
       this.registerEvent(this.app.workspace.on('file-open', file => {
         if (file instanceof TFile && file.extension === 'md') void this.hydrateNoteImages(file);
@@ -2218,16 +2272,37 @@ class DriveOnClick extends Plugin {
         if (file instanceof TFile && file.extension === 'md') void this.hydrateNoteImages(file);
       }));
     }
+    if (typeof this.registerDomEvent === 'function') {
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        this.registerDomEvent(document, 'visibilitychange', () => {
+          if (document.visibilityState === 'visible') this.triggerFocusSync();
+        });
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        this.registerDomEvent(window, 'focus', () => this.triggerFocusSync());
+      }
+    }
     this.resetAutoSyncTimer();
     this.app.workspace.onLayoutReady(() => {
+      // Register create/modify/rename AFTER initial vault indexing to avoid startup event storms
+      this.registerEvent(this.app.vault.on('create', file => this.queueLocalChange(file)));
+      this.registerEvent(this.app.vault.on('modify', file => this.queueLocalChange(file)));
+      this.registerEvent(this.app.vault.on('rename', (file, previousPath) => {
+        this.detachLocal(previousPath);
+        this.queueLocalChange(file);
+      }));
+
       const active = this.app.workspace.getActiveFile?.();
       if (active instanceof TFile && active.extension === 'md') void this.hydrateNoteImages(active);
-      // Give initial active note images a short head start on mobile before startup background sync
-      const delayMs = Platform.isMobile ? 2500 : 800;
-      this.startupSyncTimer = window.setTimeout(() => {
-        this.startupSyncTimer = null;
-        if (!this.controller.signal.aborted) void this.sync(false);
-      }, delayMs);
+
+      if (this.settings.syncOnStartup !== false) {
+        // Give initial active note images a short head start on mobile before startup sync
+        const delayMs = Platform.isMobile ? 2500 : 800;
+        this.startupSyncTimer = window.setTimeout(() => {
+          this.startupSyncTimer = null;
+          if (!this.controller.signal.aborted) void this.sync(false);
+        }, delayMs);
+      }
     });
   }
 
@@ -2246,6 +2321,16 @@ class DriveOnClick extends Plugin {
       window.clearTimeout(this.startupSyncTimer);
       this.startupSyncTimer = null;
     }
+    if (this.modifyDebounceTimer !== null) {
+      window.clearTimeout(this.modifyDebounceTimer);
+      this.modifyDebounceTimer = null;
+    }
+    if (this.focusSyncTimer !== null) {
+      window.clearTimeout(this.focusSyncTimer);
+      this.focusSyncTimer = null;
+    }
+    this.dirtyPaths.clear();
+    this.selfWritingPaths.clear();
     if (this.cloudIndexSaveTimer !== null) {
       window.clearTimeout(this.cloudIndexSaveTimer);
       this.cloudIndexSaveTimer = null;
@@ -2586,16 +2671,27 @@ class DriveOnClick extends Plugin {
 
       menu.addSeparator();
 
-      const autoOn = Number(this.settings.autoSyncMinutes) > 0;
+      const onEditOn = this.settings.syncOnModify !== false;
       menu.addItem(item => item
-        .setTitle(autoOn ? `Pause auto-sync (every ${this.settings.autoSyncMinutes} min)` : 'Resume auto-sync (every 2 min)')
-        .setIcon(autoOn ? 'pause' : 'play')
+        .setTitle(onEditOn ? 'Auto-push on edit: On (click to pause)' : 'Auto-push on edit: Off (click to enable)')
+        .setIcon(onEditOn ? 'zap' : 'pause')
         .onClick(async () => {
-          this.settings.autoSyncMinutes = autoOn ? 0 : 2;
+          this.settings.syncOnModify = !onEditOn;
+          await this.persistSettings();
+          this.updateStatusBar();
+          new Notice(this.settings.syncOnModify ? 'Auto-push on edit enabled.' : 'Auto-push on edit paused.');
+        }));
+
+      const pollMins = Number(this.settings.autoSyncMinutes) || 0;
+      menu.addItem(item => item
+        .setTitle(pollMins > 0 ? `Background poll: every ${pollMins} min (click to turn off)` : 'Background poll: Off (click for 5 min)')
+        .setIcon(pollMins > 0 ? 'clock' : 'play')
+        .onClick(async () => {
+          this.settings.autoSyncMinutes = pollMins > 0 ? 0 : 5;
           await this.persistSettings();
           this.resetAutoSyncTimer();
           this.updateStatusBar();
-          new Notice(autoOn ? 'Auto-sync paused.' : 'Auto-sync resumed (every 2 minutes).');
+          new Notice(this.settings.autoSyncMinutes > 0 ? 'Background poll enabled (every 5 minutes).' : 'Background poll turned off.');
         }));
     }
 
@@ -2850,11 +2946,168 @@ class DriveOnClick extends Plugin {
     }
   }
 
+  autoSyncSummary() {
+    const parts = [];
+    if (this.settings.syncOnModify !== false) parts.push(`Auto-push (${this.settings.modifyDebounceSeconds || 5}s)`);
+    if (this.settings.syncOnStartup !== false) parts.push('Startup');
+    if (this.settings.syncOnFocus !== false) parts.push('On resume');
+    if (Number(this.settings.autoSyncMinutes) > 0) parts.push(`Poll ${this.settings.autoSyncMinutes}m`);
+    return parts.length ? parts.join(' + ') : 'Manual only';
+  }
+
+  markSelfWriting(vaultPath) {
+    if (!vaultPath) return;
+    this.selfWritingPaths.set(vaultPath, Date.now() + SELF_WRITE_GRACE_MS);
+  }
+
+  isSelfWriting(vaultPath) {
+    const exp = this.selfWritingPaths.get(vaultPath);
+    if (!exp) return false;
+    if (Date.now() > exp) {
+      this.selfWritingPaths.delete(vaultPath);
+      return false;
+    }
+    return true;
+  }
+
+  queueLocalChange(file) {
+    if (this.settings.syncOnModify === false) return;
+    if (!this.api) return;
+    const scope = this.scope();
+    if (!scope) return;
+    if (!(file instanceof TFile)) return;
+    if (this.isSelfWriting(file.path)) return;
+    if (!isSyncableLocalFile(file, scope.localRoot, this.settings.historyFolder)) return;
+
+    const existing = this.tracked.find(
+      e => e.account === this.account && e.scopeId === scope.folder.id && !e.detached && e.path === file.path
+    );
+    if (existing && existing.localMtime && file.stat?.mtime === existing.localMtime && file.stat?.size === existing.localSize && !existing.conflict) {
+      return;
+    }
+
+    this.dirtyPaths.add(file.path);
+    if (this.modifyDebounceTimer !== null) {
+      window.clearTimeout(this.modifyDebounceTimer);
+    }
+    const delayMs = Math.max(2, Number(this.settings.modifyDebounceSeconds) || 5) * 1000;
+    this.modifyDebounceTimer = window.setTimeout(() => {
+      this.modifyDebounceTimer = null;
+      void this.flushDirtyFiles();
+    }, delayMs);
+  }
+
+  async flushDirtyFiles() {
+    if (!this.dirtyPaths.size || !this.api) return;
+    const scope = this.scope();
+    if (!scope) {
+      this.dirtyPaths.clear();
+      return;
+    }
+    const paths = Array.from(this.dirtyPaths);
+    this.dirtyPaths.clear();
+
+    await this.enqueue(async () => {
+      const signal = this.controller.signal;
+      if (signal.aborted || this.scope() !== scope) return;
+
+      const trackedByPath = new Map();
+      for (const e of this.tracked) {
+        if (e.account === this.account && e.scopeId === scope.folder.id && !e.detached) {
+          trackedByPath.set(e.path, e);
+        }
+      }
+
+      const folderIdsCache = new Map([['', scope.folder.id]]);
+      for (const [k, v] of this.cloudFolderCache.entries()) {
+        if (v) folderIdsCache.set(k, v);
+      }
+
+      const stats = { uploaded: 0, updated: 0, conflict: 0, failed: 0 };
+      let problem = '';
+      this.updateStatusBar('syncing', paths.length === 1 ? 'Saving…' : `Saving ${paths.length}…`);
+
+      for (const vaultPath of paths) {
+        if (signal.aborted || this.scope() !== scope) return;
+        const local = this.app.vault.getAbstractFileByPath(vaultPath);
+        if (!isSyncableLocalFile(local, scope.localRoot, this.settings.historyFolder)) continue;
+
+        const rec = trackedByPath.get(vaultPath);
+        try {
+          if (rec) {
+            const statUnchanged = rec.localMtime && local.stat?.mtime === rec.localMtime && local.stat?.size === rec.localSize;
+            if (statUnchanged && !rec.conflict) continue;
+            const st = await this.syncOne(rec, scope, null, signal);
+            if (st === 'conflict') stats.conflict++;
+            else if (st === 'pulled' || st === 'pushed' || st === 'updated') stats.updated++;
+          } else {
+            const rel = toRelPath(scope.localRoot, local.path);
+            if (!rel) continue;
+            const createdRec = await this.uploadNewLocal(local, rel, scope, folderIdsCache, signal);
+            this.upsertCloudIndexEntry(scope, rel, {
+              id: createdRec.id,
+              resourceKey: createdRec.resourceKey,
+              size: createdRec.localSize,
+              md5Checksum: createdRec.localHash,
+              version: '1',
+            });
+            stats.uploaded++;
+          }
+        } catch (error) {
+          stats.failed++;
+          problem ||= error.message;
+          if (error.status === 401) break;
+        }
+      }
+
+      this.saveTracked();
+      const changed = stats.uploaded + stats.updated + stats.conflict;
+      if (stats.failed) {
+        this.syncStatus = `Auto-push error: ${problem}`;
+        this.syncState = 'error';
+        this.addSyncLog('error', this.syncStatus);
+      } else if (changed > 0) {
+        this.lastSyncedAt = Date.now();
+        const parts = [];
+        if (stats.uploaded) parts.push(`${stats.uploaded} uploaded`);
+        if (stats.updated) parts.push(`${stats.updated} updated`);
+        if (stats.conflict) parts.push(`${stats.conflict} conflicts`);
+        this.syncStatus = `Auto-pushed (${parts.join(' · ')})`;
+        this.syncState = stats.conflict ? 'conflict' : 'synced';
+      } else {
+        this.syncState = this.lastSyncedAt ? 'synced' : 'idle';
+      }
+      this.syncDetail = '';
+      this.refreshViews();
+    }).catch(() => {
+      this.syncDetail = '';
+      this.updateStatusBar();
+    });
+  }
+
+  triggerFocusSync() {
+    if (this.settings.syncOnFocus === false) return;
+    if (!this.api || !this.scope() || this.syncPending) return;
+    const now = Date.now();
+    const lastActivity = Math.max(this.lastSyncedAt || 0, this.lastFocusSyncAt || 0);
+    if (now - lastActivity < FOCUS_SYNC_COOLDOWN_MS) return;
+    this.lastFocusSyncAt = now;
+    if (this.focusSyncTimer !== null) window.clearTimeout(this.focusSyncTimer);
+    this.focusSyncTimer = window.setTimeout(() => {
+      this.focusSyncTimer = null;
+      if (!this.controller.signal.aborted && this.api && this.scope() && !this.syncPending) {
+        void this.sync(false);
+      }
+    }, 500);
+  }
+
   async createLocalFile(vaultPath, bytes, isCfg) {
     const parentFolder = vaultPath.includes('/') ? vaultPath.slice(0, vaultPath.lastIndexOf('/')) : '';
     await this.ensureLocalFolders(parentFolder, isCfg);
+    this.markSelfWriting(vaultPath);
     if (isCfg) {
       await this.app.vault.adapter.writeBinary(vaultPath, toArrayBuffer(bytes));
+      this.markSelfWriting(vaultPath);
       return (await this.getLocalEntry(vaultPath)) || {
         path: vaultPath,
         name: vaultPath.split('/').pop(),
@@ -2863,7 +3116,9 @@ class DriveOnClick extends Plugin {
         isConfig: true,
       };
     }
-    return this.app.vault.createBinary(vaultPath, toArrayBuffer(bytes));
+    const created = await this.app.vault.createBinary(vaultPath, toArrayBuffer(bytes));
+    this.markSelfWriting(vaultPath);
+    return created;
   }
 
   recordConfigChange(tracker, relOrPath) {
@@ -3560,7 +3815,9 @@ class DriveOnClick extends Plugin {
     for (let i = 2; this.app.vault.getAbstractFileByPath(target); i++) {
       target = insertSuffix(normalizePath(`${histRoot}/${stamped}`), `(${i})`);
     }
+    this.markSelfWriting(target);
     await this.app.vault.createBinary(target, toArrayBuffer(utf8Encode(currentText)));
+    this.markSelfWriting(target);
   }
 
   // -------------------------------------------------------------------------
@@ -3806,19 +4063,23 @@ class DriveOnClick extends Plugin {
     }
     if (local.extension !== 'md') {
       if (sum(await this.readLocalBytes(local)) !== beforeHash) return false;
+      this.markSelfWriting(local.path);
       await vault.modifyBinary(local, toArrayBuffer(u8));
+      this.markSelfWriting(local.path);
       return true;
     }
     const text = utf8DecodeStrict(u8);
     if (text === null) throw new DriveError('Remote Markdown file is not valid UTF-8.');
     let previousText = null;
     let replaced = false;
+    this.markSelfWriting(local.path);
     await vault.process(local, current => {
       if (sum(utf8Encode(current)) !== beforeHash) return current;
       previousText = current;
       replaced = true;
       return text;
     });
+    if (replaced) this.markSelfWriting(local.path);
     if (replaced && previousText !== null && previousText !== text) {
       try {
         await this.backupLocalNoteToHistory(local, previousText, scope);
