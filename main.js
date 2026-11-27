@@ -37,6 +37,10 @@ const FILE_FIELDS = 'id,name,mimeType,parents,size,md5Checksum,version,trashed,r
 const LOCAL_EXTENSIONS = /\.(md|canvas|base|txt|json|db|pdf|svg|apng|png|jpe?g|webp|gif|bmp|avif|ico|mp3|wav|m4a|ogg|flac|mp4|webm|mov)$/i;
 const NOTE_EXTENSIONS = /\.(md|canvas|base)$/i;
 const LIGHTWEIGHT_EXTENSIONS = /\.(md|canvas|base|db)$/i;
+const IMAGE_EXTENSIONS = /\.(png|apng|jpe?g|webp|gif|bmp|avif|svg|ico)$/i;
+const AUTO_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+const AUTO_IMAGE_CONCURRENCY = 3;
+const MISSING_CACHE_TTL_MS = 5 * 60_000;
 const PDF_EXTENSION = /\.pdf$/i;
 const CONFIG_EXTENSIONS = /\.(json|js|mjs|cjs|css|wasm|txt|md|svg|png|jpe?g|webp|woff2?|ttf|otf|yaml|yml)$/i;
 const CONFIG_ROOT_EXTENSIONS = /\.json$/i;
@@ -55,6 +59,7 @@ const DEFAULT_SETTINGS = {
   historyFolder: '_history',
   autoSyncMinutes: 2,
   syncConfig: false,
+  autoLoadImages: true,
 };
 
 const textEncoder = new TextEncoder();
@@ -976,7 +981,9 @@ function safeDecodeUriComponent(raw) {
 }
 
 function parseLinkTarget(linktext) {
-  const str = String(linktext || '').trim();
+  const raw = String(linktext || '').trim();
+  const pipeIdx = raw.indexOf('|');
+  const str = pipeIdx >= 0 ? raw.slice(0, pipeIdx).trim() : raw;
   const hashIdx = str.indexOf('#');
   const rawPath = hashIdx >= 0 ? str.slice(0, hashIdx) : str;
   const subpath = hashIdx >= 0 ? str.slice(hashIdx) : '';
@@ -1024,6 +1031,48 @@ function resolveVaultLinkPath(decodedPath, sourcePath) {
 function isOnDemandAttachmentPath(decodedPath) {
   if (!decodedPath || /^[a-z][a-z0-9+.-]*:/i.test(decodedPath)) return false;
   return LOCAL_EXTENSIONS.test(decodedPath) && !NOTE_EXTENSIONS.test(decodedPath);
+}
+
+function extractEmbeddedImagePaths(markdownText) {
+  const seen = new Set();
+  const results = [];
+  const text = String(markdownText || '');
+
+  const pushTarget = raw => {
+    let cleaned = String(raw || '').trim();
+    if (!cleaned) return;
+    if (cleaned.startsWith('<') && cleaned.endsWith('>')) {
+      cleaned = cleaned.slice(1, -1).trim();
+    }
+    const hashIdx = cleaned.indexOf('#');
+    if (hashIdx >= 0) cleaned = cleaned.slice(0, hashIdx);
+    const pipeIdx = cleaned.indexOf('|');
+    if (pipeIdx >= 0) cleaned = cleaned.slice(0, pipeIdx);
+    const decoded = safeDecodeUriComponent(cleaned).replace(/\\/g, '/').trim();
+    if (!decoded || /^[a-z][a-z0-9+.-]*:/i.test(decoded)) return;
+    if (!IMAGE_EXTENSIONS.test(decoded)) return;
+    if (seen.has(decoded)) return;
+    seen.add(decoded);
+    results.push(decoded);
+  };
+
+  // Markdown embeds: ![alt](path)
+  for (const m of text.matchAll(/!\[[^\]]*\]\(([^)\r\n]+)\)/g)) {
+    let target = m[1].trim();
+    if (!target.startsWith('<')) {
+      // Strip optional trailing Markdown title like "title" or 'title'
+      const titleMatch = target.match(/^(.+?)\s+(?:"[^"]*"|'[^']*')\s*$/);
+      if (titleMatch) target = titleMatch[1].trim();
+    }
+    pushTarget(target);
+  }
+
+  // Wikilink embeds: ![[path|size]]
+  for (const m of text.matchAll(/!\[\[([^\]\r\n]+)\]\]/g)) {
+    pushTarget(m[1]);
+  }
+
+  return results;
 }
 
 function cleanLocalRoot(raw) {
@@ -1398,7 +1447,7 @@ class LocalRootModal extends Modal {
 
     new Setting(el)
       .setName('Sync mode')
-      .setDesc('"All files" syncs notes, databases, images, and PDFs. "Lightweight" auto-downloads notes and .db study databases only; clicking any undownloaded PDF or image link inside a note downloads and opens it on demand.')
+      .setDesc('"All files" syncs notes, databases, images, and PDFs. "Lightweight" auto-downloads notes and .db study databases only; embedded images load automatically when you open a note, and PDFs download on demand when clicked.')
       .addDropdown(dd => {
         dd.addOption('all', 'All files (recommended for desktop)');
         dd.addOption('notes', 'Lightweight: notes & .db only (recommended for mobile)');
@@ -1717,6 +1766,20 @@ class DriveSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName('Auto-download embedded images when opening notes')
+      .setDesc('In lightweight mode, automatically downloads missing embedded images (PNG, JPG, WebP, SVG) from Google Drive when you open a note. PDFs remain click-to-download on demand.')
+      .addToggle(t => t
+        .setValue(this.plugin.settings.autoLoadImages !== false)
+        .onChange(async val => {
+          this.plugin.settings.autoLoadImages = val;
+          await this.plugin.persistSettings();
+          if (val) {
+            const active = this.app.workspace.getActiveFile?.();
+            if (active) void this.plugin.hydrateNoteImages(active);
+          }
+        }));
+
+    new Setting(containerEl)
       .setName('Sync plugins and settings')
       .setDesc('Syncs Obsidian settings, themes, CSS snippets, and other community plugins across devices. Excludes workspace layouts, caches, and Drive on Click itself. Restart Obsidian after syncing to apply changes.')
       .addToggle(t => t
@@ -1962,7 +2025,7 @@ class DriveView extends ItemView {
 }
 
 // ---------------------------------------------------------------------------
-// Main Plugin Class: DriveOnClick v3.4.0
+// Main Plugin Class: DriveOnClick v3.5.0
 // ---------------------------------------------------------------------------
 
 class DriveOnClick extends Plugin {
@@ -1981,6 +2044,8 @@ class DriveOnClick extends Plugin {
     this.accountEmail = '';
     this.statusBarEl = null;
     this.onDemandDownloads = new Map();
+    this.noteHydrations = new Map();
+    this.missingCloudCache = new Map();
     this.cloudFolderCache = new Map();
     this._origOpenLinkText = null;
 
@@ -2036,8 +2101,21 @@ class DriveOnClick extends Plugin {
     this.installOnDemandLinkHook();
     this.registerEvent(this.app.vault.on('delete', file => this.detachLocal(file.path)));
     this.registerEvent(this.app.vault.on('rename', (_file, previousPath) => this.detachLocal(previousPath)));
+    if (typeof this.app.workspace.on === 'function') {
+      this.registerEvent(this.app.workspace.on('file-open', file => {
+        if (file instanceof TFile && file.extension === 'md') void this.hydrateNoteImages(file);
+      }));
+      this.registerEvent(this.app.workspace.on('active-leaf-change', leaf => {
+        const file = leaf?.view?.file;
+        if (file instanceof TFile && file.extension === 'md') void this.hydrateNoteImages(file);
+      }));
+    }
     this.resetAutoSyncTimer();
-    this.app.workspace.onLayoutReady(() => void this.sync(false));
+    this.app.workspace.onLayoutReady(() => {
+      void this.sync(false);
+      const active = this.app.workspace.getActiveFile?.();
+      if (active instanceof TFile && active.extension === 'md') void this.hydrateNoteImages(active);
+    });
   }
 
   onunload() {
@@ -2686,6 +2764,7 @@ class DriveOnClick extends Plugin {
   clearCloudIndex() {
     this.cloudIndex = null;
     this.cloudFolderCache.clear();
+    this.missingCloudCache.clear();
     this.app.saveLocalStorage(CLOUD_INDEX, null);
   }
 
@@ -2858,6 +2937,168 @@ class DriveOnClick extends Plugin {
     }
   }
 
+  isNoteStillOpen(notePath) {
+    const leaves = this.app.workspace.getLeavesOfType?.('markdown') || [];
+    if (!leaves.length) return this.app.workspace.getActiveFile?.()?.path === notePath;
+    return leaves.some(leaf => leaf?.view?.file?.path === notePath);
+  }
+
+  refreshOpenNoteEmbeds(notePath, downloadedByPath, domOnly = false) {
+    if (!downloadedByPath.size) return;
+    const leaves = this.app.workspace.getLeavesOfType?.('markdown') || [];
+    for (const leaf of leaves) {
+      const view = leaf?.view;
+      if (view?.file?.path !== notePath) continue;
+      const mode = typeof view.getMode === 'function' ? view.getMode() : '';
+      if (!domOnly && mode === 'preview' && typeof view.previewMode?.rerender === 'function') {
+        try { view.previewMode.rerender(true); } catch { /* Best-effort rerender */ }
+      }
+      // Also hydrate any broken embed placeholders in place (Live Preview or Reading View) without scroll jump
+      const rootEl = view.contentEl || view.containerEl;
+      if (!rootEl || typeof rootEl.querySelectorAll !== 'function') continue;
+      for (const embedEl of rootEl.querySelectorAll('.internal-embed')) {
+        if (embedEl.querySelector?.('img')) continue;
+        const srcAttr = embedEl.getAttribute?.('src') || embedEl.getAttribute?.('data-href') || '';
+        if (!srcAttr) continue;
+        const { decodedPath } = parseLinkTarget(srcAttr);
+        if (!IMAGE_EXTENSIONS.test(decodedPath)) continue;
+        const { vaultPath, fileName } = resolveVaultLinkPath(decodedPath, notePath);
+        let tfile = downloadedByPath.get(vaultPath);
+        if (!tfile && fileName) {
+          for (const [p, f] of downloadedByPath.entries()) {
+            if (p === fileName || p.endsWith(`/${fileName}`)) { tfile = f; break; }
+          }
+        }
+        if (!(tfile instanceof TFile)) continue;
+        const resourceUrl = this.app.vault.getResourcePath?.(tfile);
+        if (!resourceUrl) continue;
+        const alt = embedEl.getAttribute?.('alt') || tfile.name;
+        embedEl.empty?.();
+        embedEl.addClass?.('media-embed', 'image-embed', 'is-loaded');
+        embedEl.removeClass?.('is-unresolved');
+        embedEl.createEl?.('img', { attr: { src: resourceUrl, alt } });
+      }
+    }
+  }
+
+  async downloadEmbeddedImage(scope, relPath, fileName, signal) {
+    const cacheKey = `${scope.folder.id}:${relPath || fileName}`;
+    const missingTs = this.missingCloudCache.get(cacheKey);
+    if (missingTs && Date.now() - missingTs < MISSING_CACHE_TTL_MS) return null;
+
+    let task = this.onDemandDownloads.get(cacheKey);
+    if (!task) {
+      task = (async () => {
+        try {
+          const found = await this.findCloudFileForOnDemand(scope, relPath, fileName, signal);
+          if (!found) {
+            this.missingCloudCache.set(cacheKey, Date.now());
+            return null;
+          }
+          if (Number(found.file.size) > AUTO_IMAGE_MAX_BYTES) return null;
+          const fileMeta = found.file.md5Checksum || found.file.version
+            ? found.file
+            : (await this.api.info(found.file, signal)).file;
+          if (fileMeta.trashed || !isSyncableCloud(fileMeta) || Number(fileMeta.size) > AUTO_IMAGE_MAX_BYTES) {
+            return null;
+          }
+          const bytes = await this.api.download(fileMeta, signal);
+          return await this.enqueue(() => this.openOrTrack(fileMeta, found.rel, scope, signal, bytes));
+        } finally {
+          this.onDemandDownloads.delete(cacheKey);
+        }
+      })();
+      this.onDemandDownloads.set(cacheKey, task);
+    }
+    return task;
+  }
+
+  async hydrateNoteImages(noteFile) {
+    if (!(noteFile instanceof TFile) || noteFile.extension !== 'md') return;
+    if (this.settings.autoLoadImages === false) return;
+    if (!this.api) return;
+    const scope = this.scope();
+    if (!scope) return;
+    if (this.noteHydrations.has(noteFile.path)) return this.noteHydrations.get(noteFile.path);
+
+    const run = (async () => {
+      try {
+        const text = typeof this.app.vault.cachedRead === 'function'
+          ? await this.app.vault.cachedRead(noteFile)
+          : utf8Decode(new Uint8Array(await this.app.vault.readBinary(noteFile)));
+        const imageLinks = extractEmbeddedImagePaths(text);
+        if (!imageLinks.length) return;
+
+        const missing = [];
+        const seenKeys = new Set();
+        for (const decodedPath of imageLinks) {
+          const metaDest = this.app.metadataCache?.getFirstLinkpathDest?.(decodedPath, noteFile.path);
+          if (metaDest instanceof TFile) continue;
+          const { vaultPath, escaped, fileName } = resolveVaultLinkPath(decodedPath, noteFile.path);
+          if (!escaped && vaultPath && this.app.vault.getAbstractFileByPath(vaultPath) instanceof TFile) continue;
+          const relPath = !escaped && vaultPath ? (toRelPath(scope.localRoot, vaultPath) || '') : '';
+          const indexed = this.lookupCloudIndex(scope, relPath, fileName);
+          if (indexed && this.app.vault.getAbstractFileByPath(toVaultPath(scope.localRoot, indexed.rel)) instanceof TFile) continue;
+          const key = relPath || fileName;
+          if (!key || seenKeys.has(key)) continue;
+          const missingTs = this.missingCloudCache.get(`${scope.folder.id}:${key}`);
+          if (missingTs && Date.now() - missingTs < MISSING_CACHE_TTL_MS) continue;
+          seenKeys.add(key);
+          missing.push({ relPath, fileName });
+        }
+
+        if (!missing.length) return;
+        const signal = this.controller.signal;
+        const notice = new Notice(
+          missing.length === 1
+            ? `Loading image "${missing[0].fileName}" from Google Drive…`
+            : `Loading ${missing.length} images from Google Drive…`,
+          0
+        );
+        const downloadedByPath = new Map();
+        let nextIdx = 0;
+
+        const worker = async () => {
+          while (nextIdx < missing.length) {
+            if (signal.aborted || this.scope() !== scope || !this.isNoteStillOpen(noteFile.path)) return;
+            const item = missing[nextIdx++];
+            try {
+              const record = await this.downloadEmbeddedImage(scope, item.relPath, item.fileName, signal);
+              if (record?.path) {
+                const tfile = this.app.vault.getAbstractFileByPath(record.path);
+                if (tfile instanceof TFile) {
+                  downloadedByPath.set(tfile.path, tfile);
+                }
+              }
+            } catch { /* Individual missing image is non-fatal */ }
+          }
+        };
+
+        try {
+          const poolSize = Math.min(AUTO_IMAGE_CONCURRENCY, missing.length);
+          await Promise.all(Array.from({ length: poolSize }, () => worker()));
+        } finally {
+          notice.hide?.();
+        }
+
+        if (downloadedByPath.size) {
+          this.refreshOpenNoteEmbeds(noteFile.path, downloadedByPath);
+          window.setTimeout(() => {
+            if (!signal.aborted && this.isNoteStillOpen(noteFile.path)) {
+              this.refreshOpenNoteEmbeds(noteFile.path, downloadedByPath, true);
+            }
+          }, 120);
+          this.refreshViews();
+        }
+      } catch { /* Non-fatal background hydration */ }
+    })().finally(() => {
+      this.noteHydrations.delete(noteFile.path);
+    });
+
+    this.noteHydrations.set(noteFile.path, run);
+    return run;
+  }
+
   // -------------------------------------------------------------------------
   // History Backup (_history/) Before Cloud Overwrite
   // -------------------------------------------------------------------------
@@ -2972,7 +3213,7 @@ class DriveOnClick extends Plugin {
     return 'conflict';
   }
 
-  async openOrTrack(requested, relPath, scope, signal) {
+  async openOrTrack(requested, relPath, scope, signal, prefetchedBytes = null) {
     this.requireScope(scope);
     const existing = this.record(requested.id);
     let local;
@@ -2992,7 +3233,7 @@ class DriveOnClick extends Plugin {
       this.saveTracked();
       return existing;
     }
-    const bytes = await this.api.download(file, signal);
+    const bytes = prefetchedBytes ? toUint8(prefetchedBytes) : await this.api.download(file, signal);
     this.requireScope(scope);
 
     const isCfg = isConfigRelPath(relPath, this.configDir());

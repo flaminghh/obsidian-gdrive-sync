@@ -1,7 +1,7 @@
 {
   "id": "drive-on-click",
   "name": "Drive on Click",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "minAppVersion": "1.5.0",
   "description": "Bidirectional and on-demand Google Drive sync across desktop and mobile with incremental Changes API and version backup.",
   "author": "flaminghh",
