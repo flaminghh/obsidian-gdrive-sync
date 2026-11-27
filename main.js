@@ -919,6 +919,31 @@ function isConfigRelPath(relPath, configDir) {
   return Boolean(configDir && relPath && (relPath === configDir || relPath.startsWith(`${configDir}/`)));
 }
 
+function isCommunityPluginsRelPath(relPath, configDir) {
+  return Boolean(configDir && relPath === `${configDir}/community-plugins.json`);
+}
+
+function mergeCommunityPluginsBytes(localBytes, remoteBytes) {
+  let localArr, remoteArr;
+  try {
+    localArr = JSON.parse(utf8Decode(localBytes));
+    remoteArr = JSON.parse(utf8Decode(remoteBytes));
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(localArr) || !Array.isArray(remoteArr)) return null;
+  const merged = [];
+  for (const id of [...localArr, ...remoteArr]) {
+    if (typeof id === 'string' && id.trim() && !merged.includes(id)) {
+      merged.push(id);
+    }
+  }
+  return {
+    ids: merged,
+    bytes: utf8Encode(`${JSON.stringify(merged, null, 2)}\n`),
+  };
+}
+
 function hasUnsafeConfigSegment(parts) {
   return parts.some(p => !p || p === '.' || p === '..' || p.startsWith('.') || /[<>:"\\|?*\u0000-\u001f]/.test(p));
 }
@@ -1856,6 +1881,7 @@ class DriveSettingTab extends PluginSettingTab {
           const activeScope = this.plugin.scope();
           if (val && activeScope) {
             activeScope.changesToken = '';
+            activeScope.scannedAt = 0;
             this.app.saveLocalStorage(SYNC_FOLDER, activeScope);
           }
           this.plugin.refreshViews();
@@ -2091,7 +2117,7 @@ class DriveView extends ItemView {
 }
 
 // ---------------------------------------------------------------------------
-// Main Plugin Class: DriveOnClick v3.5.1
+// Main Plugin Class: DriveOnClick v3.5.2
 // ---------------------------------------------------------------------------
 
 class DriveOnClick extends Plugin {
@@ -3374,8 +3400,38 @@ class DriveOnClick extends Plugin {
 
     if (localHash === remoteHash) return 'aligned';
     if (!remoteBytes) remoteBytes = await this.api.download(cloudFile, signal);
+    if (isCommunityPluginsRelPath(localFile.path, this.configDir())) {
+      const mergedState = await this.tryMergeCommunityPlugins(record, localFile, localBytes, cloudFile, remoteBytes, scope, signal);
+      if (mergedState) return mergedState;
+    }
     await this.preserveConflict(record, cloudFile, remoteBytes);
     return 'conflict';
+  }
+
+  async tryMergeCommunityPlugins(record, localFile, localBytes, cloudFile, remoteBytes, scope, signal) {
+    const merged = mergeCommunityPluginsBytes(localBytes, remoteBytes);
+    if (!merged) return null;
+    const localHash = sum(localBytes);
+    const remoteHash = sum(remoteBytes);
+    const mergedHash = sum(merged.bytes);
+    const localChangedByMerge = mergedHash !== localHash;
+
+    if (localChangedByMerge) {
+      await this.app.vault.adapter.writeBinary(localFile.path, toArrayBuffer(merged.bytes));
+    }
+
+    let finalCloud = cloudFile;
+    if (mergedHash !== remoteHash) {
+      const latest = await this.api.info(record, signal);
+      if (!latest.file.trashed && latest.file.capabilities?.canEdit !== false && await this.inScope(latest.file, scope, signal)) {
+        finalCloud = await this.api.upload(latest.file, latest.etag, merged.bytes, signal);
+      }
+    }
+
+    const refreshedLocal = await this.getLocalEntry(localFile.path);
+    this.accept(record, finalCloud, mergedHash, refreshedLocal || localFile);
+    this.addSyncLog('update', `Auto-merged community-plugins.json (${merged.ids.length} plugins enabled)`);
+    return localChangedByMerge ? 'pulled' : 'pushed';
   }
 
   async openOrTrack(requested, relPath, scope, signal, prefetchedBytes = null, options = {}) {
@@ -3594,7 +3650,8 @@ class DriveOnClick extends Plugin {
     }
 
     if (cloudChanged || record.conflict) {
-      if (record.conflict?.revision === driveRevision && await this.localPathExists(record.conflict.path)) {
+      const isCommunityList = isCommunityPluginsRelPath(record.path, this.configDir());
+      if (!isCommunityList && record.conflict?.revision === driveRevision && await this.localPathExists(record.conflict.path)) {
         return 'conflict';
       }
       const remote = await this.api.download(file, signal);
@@ -3605,7 +3662,15 @@ class DriveOnClick extends Plugin {
         this.accept(record, file, localHash, local);
         return 'clean';
       }
-      if (localChanged || record.conflict || !await this.replaceLocal(local, localHash, remote, scope)) {
+      if (localChanged || record.conflict) {
+        if (isCommunityList) {
+          const mergedState = await this.tryMergeCommunityPlugins(record, local, bytes, file, remote, scope, signal);
+          if (mergedState) return mergedState;
+        }
+        await this.preserveConflict(record, file, remote);
+        return 'conflict';
+      }
+      if (!await this.replaceLocal(local, localHash, remote, scope)) {
         await this.preserveConflict(record, file, remote);
         return 'conflict';
       }
@@ -4063,8 +4128,8 @@ class DriveOnClick extends Plugin {
       this.syncDetail = '';
       this.refreshViews();
       if (stats.configUpdated > 0) {
-        this.addSyncLog('info', `Synced ${stats.configUpdated} plugin/setting file(s). Restart Obsidian to apply changes.`);
-        new Notice(`Synced ${stats.configUpdated} plugin/setting file(s). Restart Obsidian to apply changes.`);
+        this.addSyncLog('info', `Synced ${stats.configUpdated} plugin/setting file(s). Restart Obsidian to load newly synced plugins.`);
+        new Notice(`Synced ${stats.configUpdated} plugin/setting file(s). Restart Obsidian to load newly synced plugins.`);
       } else if (manual) {
         new Notice(`Drive on Click · ${this.syncStatus}`);
       }
