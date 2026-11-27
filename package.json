@@ -1,0 +1,18 @@
+{
+  "name": "drive-on-click",
+  "version": "3.1.0",
+  "description": "Bidirectional and on-demand Google Drive sync across desktop and mobile with incremental Changes API and version backup.",
+  "main": "main.js",
+  "license": "MIT",
+  "author": "flaminghh",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/flaminghh/obsidian-gdrive-sync.git"
+  },
+  "keywords": [
+    "obsidian",
+    "obsidian-plugin",
+    "google-drive",
+    "sync"
+  ]
+}

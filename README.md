@@ -1,53 +1,55 @@
-# Obsidian Google Drive 双向与按需同步 (`drive-on-click`)
+# Drive on Click
 
-适用于 **Windows / macOS / Android / iPadOS** 的跨平台 Obsidian Google Drive 同步插件，零外部依赖、单文件运行，专为大附件知识库（数千篇笔记 + GB 级图片/PDF）设计。
+Cross-platform (**Windows, macOS, Linux, Android, and iOS/iPadOS**) bidirectional and on-demand Google Drive sync plugin for Obsidian. Built purely with Obsidian's official API and Web Standards (zero Node.js, Electron, or third-party backend dependencies).
 
-## 核心特性
+## Features
 
-- **三端一键浏览器登录 Google 账号**：通过 `obsidian://drive-on-click` 协议 + GitHub Pages 静态回调页（`docs/oauth-callback.html`）+ PKCE 完成授权，Windows、Android、iPad 体验一致；同时保留电脑端桌面 OAuth 与跨设备凭证导入/导出。
-- **Google Drive Changes API 秒级增量同步**：首次对齐后记录 `startPageToken`，日常同步仅拉取云端真实变更 + 本地 `mtime/size` 快速比对，千级文件库日常同步 1–2 秒完成。
-- **手机 / iPad 轻量按需模式**：自动双向同步所有 `.md` / `.canvas` / `.base` 笔记（本地新建/修改照常上传），图片与 PDF 在侧边栏按需点开下载，不撑爆手机/iPad 空间。
-- **长期安全保留策略**：
-  - 默认**绝不自动删除**本地或云端文件；
-  - 云端较新版本覆盖本地 `.md` 前，自动将本地旧版备份至 `<本地目录>/_history/`；
-  - 两端同时修改时保留双版本（额外保存 `[Drive 冲突 xxxxxxxx]` 副本），触屏一键对比合并。
-
----
-
-## 一、部署 GitHub 仓库与 Pages（只需配置一次）
-
-1. 在 GitHub 上创建公开仓库 `https://github.com/flaminghh/obsidian-gdrive-sync`（**仓库内不含任何密钥**，`.gitignore` 已屏蔽 `data.json` 与所有密钥文件）。
-2. 将本目录推送到 `main` 分支，并创建一个 Release（Tag 填 `3.0.0`），把根目录的 `main.js`、`manifest.json`、`styles.css` 三个文件作为 Release 附件上传（供 BRAT 自动下载）。
-3. 打开仓库 **Settings → Pages**：
-   - **Source**：`Deploy from a branch`
-   - **Branch**：`main`，目录选 **`/docs`**，点击 Save。
-   - 等待约 1 分钟，确认可访问：`https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html`。
+- **Cross-platform OAuth 2.0 (PKCE) login**: Uses the `obsidian://drive-on-click` protocol callback together with a transparent, self-hostable static redirect page (`docs/oauth-callback.html`) so desktop, Android, and iPad share the same sign-in flow. Also supports exporting and importing credentials between your own devices.
+- **Fast incremental sync via Google Drive Changes API**: After initial alignment, routine syncs fetch only cloud changes (`changes.list`) combined with local `mtime`/`size` fast-path checks—scaling cleanly to vaults with thousands of notes and gigabytes of PDFs and images.
+- **Mobile lightweight mode (on-demand attachments)**: Automatically syncs Markdown/Canvas/Base notes bidirectionally while letting you download large PDFs and images on demand from the Drive sidebar to save mobile storage.
+- **Data-safety first**:
+  - Never auto-deletes local or cloud files.
+  - Backs up previous local Markdown notes to `_history/` before applying a newer cloud revision (excluded from upload).
+  - Preserves both versions (`[Drive 冲突 <hash>]`) whenever both sides were modified concurrently, with a touch-friendly conflict modal.
 
 ---
 
-## 二、配置 Google Cloud OAuth（只需配置一次）
+## Setup Guide
 
-1. 打开 [Google Cloud Console → APIs & Services → Credentials](https://console.cloud.google.com/apis/credentials)。
-2. 启用 **Google Drive API**。
-3. 在 **OAuth consent screen（OAuth 同意屏幕）** 中建议点击 **Publish App** 切到生产状态（个人自用无需提交审核，授权时点「继续」即可避免 Testing 模式每 7 天令牌过期）。
-4. 创建一个 **Web application（Web 应用）** 类型的 OAuth 2.0 Client ID：
-   - 在 **Authorized redirect URIs** 中添加：
-     ```
-     https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html
-     ```
-   - 保存后记录下你的 **Client ID** 和 **Client Secret**。
+### 1. Create Your Own Google Cloud OAuth Client (Free, One-Time)
 
----
-
-## 三、Android / iPad 免拷贝一键安装（通过 BRAT）
-
-1. 在 Android 手机或 iPad 上打开 Obsidian，新建一个**本地仓库**（iPad 请选「我的 iPad」，不要放进 iCloud 避免双重同步冲突）。
-2. 在 Obsidian **设置 → 社区插件** 中搜索并安装官方插件 **BRAT**（*Beta Reviewers Auto-update Tester*）。
-3. 打开 BRAT 设置 → 点击 **Add Beta plugin** → 输入：
+1. Open [Google Cloud Console -> APIs & Services -> Credentials](https://console.cloud.google.com/apis/credentials) and enable the **Google Drive API**.
+2. In **Google Auth Platform -> Branding**, fill in an app name, support email, homepage, and privacy policy URL, then switch **Audience -> Publishing status** to **In production** (personal use does not require Google verification, and avoids the 7-day Testing token expiration).
+3. Under **Clients**, create a **Web application** OAuth 2.0 Client ID and add your redirect URI under **Authorised redirect URIs**:
    ```
-   flaminghh/obsidian-gdrive-sync
+   https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html
    ```
-4. 启用 **Google Drive 双向与按需同步** 插件。
-5. 打开插件设置页 → 填入你的 Google OAuth **Client ID** 与 **Client Secret**（回调地址已默认预填好）→ 点击 **「一键登录 Google 账号」**，系统浏览器授权后会自动跳回 Obsidian 完成登录！
-   - *(或者也可以在电脑端点击「导出手机凭证」，在手机/iPad 点「粘贴同步凭证连接」，连 Client ID/Secret 都不用手填。)*
-6. 在右侧 Google Drive 面板进入你在云端建好的目标目录（如 `Obsidian-Garten`）→ 点击 **「设为同步目录」** → 点击 **「双向全量同步」** 即可开始三端互通。
+   *(You may also fork this repository and host `docs/oauth-callback.html` on your own GitHub Pages or static site, then set that URL in plugin settings.)*
+
+### 2. Connect & Sync in Obsidian
+
+1. Open **Settings -> Drive on Click** (or open the right sidebar Drive view).
+2. Enter your **Client ID** and **Client Secret**, verify the callback URL, and click **Sign in with Google** (一键登录 Google 账号).
+3. Browse to a folder in your Google Drive and click **设为同步目录** (Set sync folder).
+4. Click **目录/模式** (Folder/Mode) to select your local mapped folder (e.g., `Garten` or entire vault) and choose **All files** (desktop) or **Lightweight notes-only** (mobile/iPad).
+5. Click **全量对齐** (Full alignment) once to match existing files by MD5 without redundant uploads and activate Changes API incremental sync.
+
+---
+
+## Network & Privacy Disclosure
+
+- **External services contacted**:
+  - `https://accounts.google.com` and `https://oauth2.googleapis.com`: OAuth 2.0 authorization and token refresh.
+  - `https://www.googleapis.com`: Direct Google Drive API v3 calls (`files`, `upload`, `changes`, `about`) for listing, downloading, uploading, and synchronizing files in your chosen folder.
+  - User-configured static OAuth callback page (default `https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html`, full source in `docs/oauth-callback.html`): Runs 100% client-side in your browser solely to redirect the OAuth `code` and `state` back to `obsidian://drive-on-click`. It does not log, store, or transmit any tokens or user data.
+- **No telemetry or third-party servers**: All note and attachment data flows directly between your device and Google Drive. Your OAuth credentials are stored strictly locally on your device.
+- **Privacy policy**: See [docs/privacy.html](docs/privacy.html).
+
+---
+
+## 中文使用说明
+
+1. 在 Google Cloud 创建 **Web 应用** OAuth 客户端，将回调地址设为 `https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html`（并在 Audience 发布到生产模式避免 7 天过期）。
+2. 在插件设置中填入 Client ID / Client Secret，点击「**一键登录 Google 账号**」即可在 Windows / Android / iPad 三端直接通过浏览器完成登录（也支持「导出跨设备凭证」复制到其他设备）。
+3. 进入云端目标目录点「**设为同步目录**」，在「**目录/模式**」确认本地映射目录与模式（手机/iPad 推荐默认「轻量模式：仅自动下载笔记」），首次点「**全量对齐**」后即可享受 Changes API 秒级增量同步。
+4. **安全机制**：绝不自动删文件；云端覆盖本地 `.md` 前自动备份旧版到 `_history/`；双端冲突保留双版本，点击「冲突」按钮即可对比合并。

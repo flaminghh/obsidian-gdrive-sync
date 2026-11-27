@@ -1,9 +1,9 @@
 {
   "id": "drive-on-click",
-  "name": "Google Drive 双向与按需同步",
-  "version": "3.0.0",
+  "name": "Drive on Click",
+  "version": "3.1.0",
   "minAppVersion": "1.5.0",
-  "description": "跨平台（Windows/macOS/Android/iPad）Google Drive 双向同步与按需下载，支持三端一键 OAuth 登录、Changes 增量同步、手机轻量模式与历史版本保护。",
+  "description": "Bidirectional and on-demand Google Drive sync across desktop and mobile with incremental Changes API and version backup.",
   "author": "flaminghh",
   "authorUrl": "https://github.com/flaminghh",
   "isDesktopOnly": false

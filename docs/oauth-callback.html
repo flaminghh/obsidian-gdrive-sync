@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Google Drive 授权回调 · Obsidian</title>
+  <title>Drive on Click OAuth Callback</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -49,20 +49,9 @@
       box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
       text-align: center;
     }
-    h1 {
-      margin: 0 0 10px;
-      font-size: 20px;
-    }
-    p {
-      margin: 8px 0;
-      color: var(--muted);
-      font-size: 14px;
-      line-height: 1.6;
-      word-break: break-word;
-    }
-    .err {
-      color: var(--danger);
-    }
+    h1 { margin: 0 0 10px; font-size: 20px; }
+    p { margin: 8px 0; color: var(--muted); font-size: 14px; line-height: 1.6; word-break: break-word; }
+    .err { color: var(--danger); }
     .btn {
       display: inline-block;
       margin-top: 16px;
@@ -74,59 +63,52 @@
       font-weight: 600;
       font-size: 15px;
     }
-    .btn:hover {
-      background: var(--accent-hover);
-    }
-    .hint {
-      margin-top: 14px;
-      font-size: 12px;
-    }
+    .btn:hover { background: var(--accent-hover); }
+    .hint { margin-top: 14px; font-size: 12px; }
   </style>
 </head>
 <body>
   <main class="card">
     <h1 id="title">正在返回 Obsidian…</h1>
     <p id="msg">已收到 Google 授权结果，正在尝试自动唤起 Obsidian 完成登录。</p>
-    <a id="openBtn" class="btn" href="#" style="display:none;">返回 Obsidian 完成登录</a>
-    <p class="hint">此页面为纯静态中转页，不存储、不上传任何授权码或个人数据。完成后可直接关闭此标签页。</p>
+    <a id="openBtn" class="btn" href="#" style="display:none;">返回 Obsidian 完成登录 / Return to Obsidian</a>
+    <p class="hint">Static client-side redirect page. No tokens or personal data are stored or transmitted. You can close this tab afterwards.</p>
   </main>
   <script>
-    (function () {
-      var params = new URLSearchParams(window.location.search);
-      var code = params.get('code');
-      var state = params.get('state');
-      var error = params.get('error');
-      var titleEl = document.getElementById('title');
-      var msgEl = document.getElementById('msg');
-      var btnEl = document.getElementById('openBtn');
+    (() => {
+      const params = new URLSearchParams(window.location.search);
+      const code = params.get('code');
+      const state = params.get('state');
+      const error = params.get('error');
+      const titleEl = document.getElementById('title');
+      const msgEl = document.getElementById('msg');
+      const btnEl = document.getElementById('openBtn');
 
       if (!code && !error) {
-        titleEl.textContent = 'Google Drive OAuth 回调页';
-        msgEl.textContent = '本页面仅用于 Obsidian「Google Drive 双向与按需同步」插件完成浏览器登录回调，请从 Obsidian 内发起登录。';
+        titleEl.textContent = 'Drive on Click OAuth Callback';
+        msgEl.textContent = 'Start sign-in from inside the Obsidian Drive on Click plugin. / 请在 Obsidian 插件内发起 Google 登录。';
         return;
       }
 
-      var target = new URL('obsidian://drive-on-click');
+      const target = new URL('obsidian://drive-on-click');
       if (code) target.searchParams.set('code', code);
       if (state) target.searchParams.set('state', state);
       if (error) target.searchParams.set('error', error);
 
-      var deepLink = target.toString();
+      const deepLink = target.toString();
       btnEl.href = deepLink;
       btnEl.style.display = 'inline-block';
 
       if (error) {
         titleEl.textContent = 'Google 授权未完成';
-        msgEl.textContent = 'Google 返回错误：' + error + '。请点击下方按钮返回 Obsidian 重试。';
+        msgEl.textContent = `Google returned error: ${error}. Please return to Obsidian and try again.`;
         msgEl.className = 'err';
       } else {
         titleEl.textContent = '授权成功，正在返回 Obsidian';
-        msgEl.textContent = '如果浏览器没有自动跳转，请点击下方按钮回到 Obsidian 完成最后一步。';
-        // Attempt automatic handoff back to Obsidian
+        msgEl.textContent = '如果浏览器没有自动跳转，请点击下方按钮返回 Obsidian 完成登录。';
         window.location.replace(deepLink);
       }
 
-      // Clear query string from browser history for hygiene
       try {
         window.history.replaceState({}, document.title, window.location.pathname);
       } catch (_) {}

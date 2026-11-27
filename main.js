@@ -17,7 +17,7 @@ const VIEW = 'drive-on-click';
 const PROTOCOL_ACTION = 'drive-on-click';
 const SECRET = 'drive-on-click-oauth';
 const TRACKED = 'drive-on-click-files';
-const MOUNTED = 'drive-on-click-mounted';
+const LEGACY_MOUNTED = 'drive-on-click-mounted';
 const SYNC_FOLDER = 'drive-on-click-sync-folder';
 const DRIVE_ROOT = { id: 'root', name: '我的云端硬盘' };
 const DEFAULT_REDIRECT_URI = 'https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html';
@@ -65,7 +65,7 @@ class DriveError extends Error {
 }
 
 // ---------------------------------------------------------------------------
-// Pure Web API binary / encoding / crypto helpers (ZERO Node/global-buf usage)
+// Pure Web API binary / encoding / crypto helpers (100% cross-platform)
 // ---------------------------------------------------------------------------
 
 function toUint8(input) {
@@ -138,14 +138,6 @@ function toBase64Url(bytes) {
   return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
-function fromBase64Url(str) {
-  const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
-  const bin = atob(padded);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 function randomBase64Url(length) {
   const buf = new Uint8Array(length);
   crypto.getRandomValues(buf);
@@ -174,7 +166,7 @@ async function sha256Base64Url(input) {
   return toBase64Url(await sha256Bytes(input));
 }
 
-// Pure-JS RFC 1321 MD5 matching Google Drive md5Checksum on Desktop, Android, and iPad
+// Pure-JS RFC 1321 MD5 matching Google Drive md5Checksum on Desktop & Mobile
 const MD5_S = new Uint8Array([
   7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
   5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
@@ -315,12 +307,12 @@ function sleep(ms, signal) {
       reject(signal.reason || new DriveError('同步已取消。'));
       return;
     }
-    const timer = setTimeout(() => {
+    const timer = window.setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
     function onAbort() {
-      clearTimeout(timer);
+      window.clearTimeout(timer);
       reject(signal.reason || new DriveError('同步已取消。'));
     }
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -328,27 +320,7 @@ function sleep(ms, signal) {
 }
 
 // ---------------------------------------------------------------------------
-// Lazy Desktop-Only Node / Electron loader (never invoked on Android / iPad)
-// ---------------------------------------------------------------------------
-
-let cachedDesktop = null;
-function desktopModules() {
-  if (Platform.isMobile) {
-    throw new DriveError('当前操作仅支持电脑端。');
-  }
-  if (!cachedDesktop) {
-    cachedDesktop = {
-      http: require('node:http'),
-      fs: require('node:fs/promises'),
-      path: require('node:path'),
-      electron: require('electron'),
-    };
-  }
-  return cachedDesktop;
-}
-
-// ---------------------------------------------------------------------------
-// Cross-Platform HTTP via Obsidian requestUrl (Windows/macOS/Android/iPad)
+// Cross-Platform HTTP via Obsidian requestUrl (Desktop + Android + iOS)
 // ---------------------------------------------------------------------------
 
 async function googleRequest(url, { method = 'GET', headers = {}, body, limit = 4 * 1024 * 1024, signal } = {}) {
@@ -413,7 +385,7 @@ async function googleRequest(url, { method = 'GET', headers = {}, body, limit = 
 }
 
 // ---------------------------------------------------------------------------
-// OAuth: Cross-Platform Protocol Callback (GitHub Pages) + Desktop Loopback + Import
+// Cross-Platform OAuth 2.0 (PKCE + obsidian:// protocol callback + Import)
 // ---------------------------------------------------------------------------
 
 function validateClientPair(id, secret) {
@@ -425,27 +397,17 @@ function validateClientPair(id, secret) {
   return { id: cid, secret: csec };
 }
 
-function readClient(raw) {
-  let client;
-  try {
-    const parsed = JSON.parse(raw);
-    client = parsed.installed || parsed.web;
-  } catch { /* Handled below */ }
-  if (!client) throw new DriveError('请选择 Google Cloud 下载的 OAuth 客户端 JSON 文件。');
-  return validateClientPair(client.client_id, client.client_secret);
-}
-
 function readImportedCredentials(raw) {
   let parsed;
   try {
     parsed = JSON.parse(String(raw || '').trim());
   } catch {
-    throw new DriveError('凭证不是有效的 JSON 格式，请完整复制电脑端导出的内容。');
+    throw new DriveError('凭证不是有效的 JSON 格式，请完整复制导出的内容。');
   }
   const { id, secret } = validateClientPair(parsed?.id || parsed?.client_id, parsed?.secret || parsed?.client_secret);
   const refresh = String(parsed?.refresh || parsed?.refresh_token || '').trim();
   if (!refresh) {
-    throw new DriveError('同步凭证缺少 refresh 令牌，请从电脑端重新导出。');
+    throw new DriveError('同步凭证缺少 refresh 令牌，请重新导出。');
   }
   return {
     id,
@@ -462,7 +424,7 @@ function validateRedirectUri(raw) {
   try {
     parsed = new URL(val);
   } catch {
-    throw new DriveError('回调地址格式无效，请填写 https:// 开头的 GitHub Pages 回调 URL。');
+    throw new DriveError('回调地址格式无效，请填写 https:// 开头的 OAuth 回调 URL。');
   }
   if (parsed.protocol !== 'https:' && parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
     throw new DriveError('Google OAuth 回调地址必须使用 https:// 协议。');
@@ -484,57 +446,6 @@ function buildGoogleAuthUrl({ clientId, redirectUri, state, challenge }) {
     code_challenge: challenge,
   });
   return url.toString();
-}
-
-function loopbackDesktop(state, signal) {
-  const { http } = desktopModules();
-  const server = http.createServer();
-  let timer;
-  let finish;
-  let rejectReady;
-  let settled = false;
-  const result = new Promise((resolve, reject) => {
-    finish = (error, code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener('abort', cancel);
-      server.close();
-      if (error) {
-        rejectReady?.(error);
-        reject(error);
-      } else {
-        resolve(code);
-      }
-    };
-    function cancel() { finish(new DriveError('Google 授权已取消。')); }
-    signal.addEventListener('abort', cancel, { once: true });
-    timer = setTimeout(() => finish(new DriveError('Google 授权已超时，请重试。')), OAUTH_TIMEOUT_MS);
-    server.on('request', (req, res) => {
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store');
-      const params = new URLSearchParams(req.url?.startsWith('/oauth?') ? req.url.slice(7) : '');
-      if (req.method !== 'GET' || params.get('state') !== state) {
-        res.writeHead(404).end('Not found');
-        return;
-      }
-      const code = params.get('code');
-      if (!code || params.has('error')) {
-        res.writeHead(400).end('授权未完成。可以返回 Obsidian 重试。');
-        finish(new DriveError('Google 授权未完成。'));
-        return;
-      }
-      res.end('已收到 Google 授权。可以关闭这个页面，返回 Obsidian。');
-      finish(null, code);
-    });
-  });
-  result.catch(() => {});
-  const ready = new Promise((resolve, reject) => {
-    rejectReady = reject;
-    server.on('error', () => finish(new DriveError('无法开启本机授权回调。')));
-    server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}/oauth`));
-  });
-  return { ready, result, close: () => finish(new DriveError('Google 授权已取消。')) };
 }
 
 async function tokenRequest(client, params, signal) {
@@ -559,34 +470,7 @@ async function tokenRequest(client, params, signal) {
   return tokens;
 }
 
-async function authorizeDesktopLoopback(client, signal) {
-  signal.throwIfAborted();
-  const verifier = randomBase64Url(32);
-  const state = randomBase64Url(24);
-  const challenge = await sha256Base64Url(verifier);
-  const callback = loopbackDesktop(state, signal);
-  try {
-    const redirectUri = await callback.ready;
-    signal.throwIfAborted();
-    openExternalUrl(buildGoogleAuthUrl({ clientId: client.id, redirectUri, state, challenge }));
-    const code = await callback.result;
-    return await tokenRequest(client, {
-      grant_type: 'authorization_code',
-      code,
-      code_verifier: verifier,
-      redirect_uri: redirectUri,
-    }, signal);
-  } finally {
-    callback.close();
-  }
-}
-
 function openExternalUrl(url) {
-  if (!Platform.isMobile) {
-    try {
-      return desktopModules().electron.shell.openExternal(url);
-    } catch { /* Fallback to window.open */ }
-  }
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
@@ -600,7 +484,7 @@ function openDriveWeb(file) {
     url.searchParams.set('id', file.id);
     if (file.resourceKey) url.searchParams.set('resourcekey', file.resourceKey);
   }
-  return openExternalUrl(url.toString());
+  openExternalUrl(url.toString());
 }
 
 function resourceHeaders(file) {
@@ -850,241 +734,7 @@ class DriveApi {
   }
 
   openWeb(file) {
-    return openDriveWeb(file);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// MountedDrive: Desktop-only Google Drive for Desktop mount (G:\My Drive)
-// ---------------------------------------------------------------------------
-
-function mountVersion(stat) {
-  return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-}
-
-class MountedDrive {
-  constructor(root) {
-    this.kind = 'mounted';
-    this.root = root;
-  }
-
-  static async find() {
-    const { fs } = desktopModules();
-    for (const letter of 'GHIJKLMNOPQRSTUVWXYZ') {
-      for (const name of ['My Drive', 'Meine Ablage', '我的云端硬盘', 'Mon Drive']) {
-        const root = `${letter}:\\${name}`;
-        try {
-          if ((await fs.stat(root)).isDirectory()) return new MountedDrive(await fs.realpath(root));
-        } catch { /* Try next drive letter */ }
-      }
-    }
-    throw new DriveError('没有找到 Google Drive。请先在 Windows 打开 Google Drive 并登录，看到「我的云端硬盘」后再试。');
-  }
-
-  async account() {
-    return { id: `desktop:${this.root.toLowerCase()}`, email: this.root };
-  }
-
-  decodeId(id) {
-    return id === 'root' ? '' : utf8Decode(fromBase64Url(id));
-  }
-
-  encodeRel(rel) {
-    return rel ? toBase64Url(utf8Encode(rel)) : 'root';
-  }
-
-  isInside(file, root) {
-    const { path } = desktopModules();
-    const relative = path.relative(
-      path.join(this.root, this.decodeId(root.id)),
-      path.join(this.root, this.decodeId(file.id))
-    );
-    return !!relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-  }
-
-  assertWithinRoot(targetPath) {
-    const { path } = desktopModules();
-    const within = path.relative(this.root, targetPath);
-    if (path.isAbsolute(within) || within === '..' || within.startsWith(`..${path.sep}`)) {
-      throw new DriveError('该位置超出了 Google Drive 文件夹。');
-    }
-  }
-
-  async resolve(id) {
-    const { fs, path } = desktopModules();
-    const relative = this.decodeId(id);
-    const absolute = path.join(this.root, relative);
-    this.assertWithinRoot(absolute);
-    try {
-      const actual = await fs.realpath(absolute);
-      this.assertWithinRoot(actual);
-      return actual;
-    } catch (error) {
-      if (error.code === 'ENOENT' || error.code === 'ENODEV') {
-        throw new DriveError('找不到 Google Drive 文件。请查看桌面版是否已连接。', 404);
-      }
-      throw error;
-    }
-  }
-
-  entry(absolute, stat) {
-    const { path } = desktopModules();
-    const rel = path.relative(this.root, absolute);
-    return {
-      id: this.encodeRel(rel),
-      name: path.basename(absolute),
-      mimeType: stat.isDirectory() ? FOLDER_MIME : guessMimeType(path.basename(absolute)),
-      size: String(stat.size),
-      version: mountVersion(stat),
-    };
-  }
-
-  async list(folder, page = '', pageSize = 100) {
-    const { fs, path } = desktopModules();
-    const directory = await this.resolve(folder.id);
-    const entries = (await fs.readdir(directory, { withFileTypes: true }))
-      .filter(entry => !entry.name.startsWith('.') && (entry.isFile() || entry.isDirectory()))
-      .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name, undefined, { numeric: true }));
-    const offset = Number(page || 0);
-    const files = await Promise.all(entries.slice(offset, offset + pageSize).map(async entry => {
-      const absolute = path.join(directory, entry.name);
-      const file = {
-        id: this.encodeRel(path.relative(this.root, absolute)),
-        name: entry.name,
-        mimeType: entry.isDirectory() ? FOLDER_MIME : guessMimeType(entry.name),
-      };
-      if (entry.isFile() && LOCAL_EXTENSIONS.test(entry.name)) {
-        try {
-          const st = await fs.stat(absolute);
-          file.size = String(st.size);
-          file.version = mountVersion(st);
-        } catch (error) {
-          if (error.code !== 'ENOENT') throw error;
-        }
-      }
-      return file;
-    }));
-    return { files, nextPageToken: offset + pageSize < entries.length ? String(offset + pageSize) : '' };
-  }
-
-  async info(record) {
-    const { fs } = desktopModules();
-    const absolute = await this.resolve(record.id);
-    const file = this.entry(absolute, await fs.stat(absolute));
-    if (file.id !== record.id) throw new DriveError('Google Drive 文件位置已改变，请重新打开。');
-    return { file, etag: file.version };
-  }
-
-  async download(file) {
-    const { fs } = desktopModules();
-    const limit = maxBytes();
-    if (Number(file.size) > limit) throw new DriveError(`文件超过 ${maxBytesLabel()}，请在 Google Drive 中打开。`);
-    const absolute = await this.resolve(file.id);
-    const handle = await fs.open(absolute, 'r');
-    try {
-      const stat = await handle.stat();
-      if (stat.size > limit) throw new DriveError(`文件超过 ${maxBytesLabel()}，请在 Google Drive 中打开。`);
-      const buf = await handle.readFile();
-      const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-      if (bytes.byteLength > limit || (file.version && mountVersion(await handle.stat()) !== file.version)) {
-        throw new DriveError('下载时云端文件发生变化，请重试。', 412);
-      }
-      return bytes;
-    } finally {
-      await handle.close();
-    }
-  }
-
-  async upload(file, etag, bytes) {
-    const { fs } = desktopModules();
-    const u8 = toUint8(bytes);
-    const limit = maxBytes();
-    const absolute = await this.resolve(file.id);
-    const handle = await fs.open(absolute, 'r+');
-    const writeAll = async content => {
-      let offset = 0;
-      while (offset < content.byteLength) {
-        const { bytesWritten } = await handle.write(content, offset, content.byteLength - offset, offset);
-        if (!bytesWritten) throw new DriveError('Google Drive 拒绝写入。');
-        offset += bytesWritten;
-      }
-      await handle.truncate(content.byteLength);
-      await handle.sync();
-    };
-    try {
-      const before = await handle.stat();
-      if (before.size > limit || (etag && mountVersion(before) !== etag)) {
-        throw new DriveError('云端文件有新改动，请重试。', 412);
-      }
-      const origBuf = await handle.readFile();
-      const original = new Uint8Array(origBuf.buffer, origBuf.byteOffset, origBuf.byteLength);
-      if (etag && mountVersion(await handle.stat()) !== etag) {
-        throw new DriveError('云端文件有新改动，请重试。', 412);
-      }
-      try {
-        await writeAll(u8);
-      } catch (error) {
-        try {
-          await writeAll(original);
-        } catch {
-          error.driveCopy = original;
-        }
-        throw error;
-      }
-      return this.entry(absolute, await handle.stat());
-    } finally {
-      await handle.close();
-    }
-  }
-
-  async createFolder(parentId, name) {
-    const { fs, path } = desktopModules();
-    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) {
-      throw new DriveError(`非法文件夹名：${name}`);
-    }
-    const parentAbs = await this.resolve(parentId);
-    const targetAbs = path.join(parentAbs, name);
-    this.assertWithinRoot(targetAbs);
-    await fs.mkdir(targetAbs, { recursive: true });
-    const actual = await fs.realpath(targetAbs);
-    this.assertWithinRoot(actual);
-    return this.entry(actual, await fs.stat(actual));
-  }
-
-  async createFile(parentId, name, bytes) {
-    const { fs, path } = desktopModules();
-    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) {
-      throw new DriveError(`非法文件名：${name}`);
-    }
-    const u8 = toUint8(bytes);
-    const limit = maxBytes();
-    if (u8.byteLength > limit) {
-      throw new DriveError(`本地文件超过 ${maxBytesLabel()}，暂不自动上传。`);
-    }
-    const parentAbs = await this.resolve(parentId);
-    const targetAbs = path.join(parentAbs, name);
-    this.assertWithinRoot(targetAbs);
-    const handle = await fs.open(targetAbs, 'wx');
-    try {
-      let offset = 0;
-      while (offset < u8.byteLength) {
-        const { bytesWritten } = await handle.write(u8, offset, u8.byteLength - offset, offset);
-        if (!bytesWritten) throw new DriveError('Google Drive 拒绝写入新文件。');
-        offset += bytesWritten;
-      }
-      await handle.sync();
-      const stat = await handle.stat();
-      const actual = await fs.realpath(targetAbs);
-      this.assertWithinRoot(actual);
-      return this.entry(actual, stat);
-    } finally {
-      await handle.close();
-    }
-  }
-
-  async openWeb(file) {
-    const { electron } = desktopModules();
-    electron.shell.showItemInFolder(await this.resolve(file.id));
+    openDriveWeb(file);
   }
 }
 
@@ -1241,7 +891,7 @@ function scanLocal(vault, localRoot, historyFolder = '_history') {
 }
 
 // ---------------------------------------------------------------------------
-// Modals: Conflict, Export, Connect (3-Platform One-Click + Loopback + Import), LocalRoot, Bulk
+// Modals: Conflict, Export, Connect, LocalRoot, Bulk
 // ---------------------------------------------------------------------------
 
 class ConflictModal extends Modal {
@@ -1292,7 +942,7 @@ class ExportCredentialsModal extends Modal {
   onOpen() {
     this.setTitle('导出跨设备同步凭证');
     this.contentEl.createEl('p', {
-      text: '把下方凭证发送到你的 Android 手机或 iPad，在插件里点「粘贴同步凭证连接」即可直接使用（连 Client ID/Secret 也会一并填入）。',
+      text: '把下方凭证发送到你的 Android 手机或 iPad，在插件里点「粘贴同步凭证连接」即可直接使用（Client ID 与 Secret 也会一并填入）。',
     });
     this.contentEl.createEl('p', {
       cls: 'drive-status',
@@ -1332,12 +982,10 @@ class ConnectModal extends Modal {
     const el = this.contentEl;
     const settings = this.plugin.settings;
 
-    // Method 1: Cross-Platform One-Click Browser Login via GitHub Pages + obsidian:// protocol!
-    el.createEl('h3', { text: '方式一：三端一键浏览器登录（推荐 · Windows / Android / iPad 通用）' });
-    el.createEl('p', {
-      cls: 'drive-status',
-      text: `通过你的 GitHub Pages 回调页（${settings.redirectUri}）授权后自动跳回 Obsidian，无需拷贝令牌。`,
-    });
+    new Setting(el)
+      .setName('方式一：三端一键浏览器登录（桌面 / Android / iPad 通用）')
+      .setDesc(`通过 OAuth 回调页（${settings.redirectUri}）授权后自动跳回 Obsidian。`)
+      .setHeading();
 
     let clientIdVal = settings.oauthClientId || '';
     let clientSecretVal = settings.oauthClientSecret || '';
@@ -1347,7 +995,7 @@ class ConnectModal extends Modal {
       .setName('Client ID')
       .addText(t => t.setPlaceholder('xxxx.apps.googleusercontent.com').setValue(clientIdVal).onChange(v => { clientIdVal = v.trim(); }));
     new Setting(el)
-      .setName('Client Secret')
+      .setName('Client secret')
       .addText(t => {
         t.inputEl.type = 'password';
         t.setPlaceholder('GOCSPX-...');
@@ -1355,7 +1003,7 @@ class ConnectModal extends Modal {
         t.onChange(v => { clientSecretVal = v.trim(); });
       });
     new Setting(el)
-      .setName('GitHub Pages 回调地址')
+      .setName('OAuth 回调地址')
       .addText(t => t.setValue(redirectVal).onChange(v => { redirectVal = v.trim(); }));
 
     const webStatus = el.createEl('p', { cls: 'drive-status', attr: { role: 'status' } });
@@ -1377,14 +1025,11 @@ class ConnectModal extends Modal {
       }
     }));
 
-    el.createEl('hr');
+    new Setting(el)
+      .setName('方式二：粘贴跨设备同步凭证（免输 Client ID/Secret）')
+      .setDesc('在已登录设备上点击「导出跨设备凭证」，粘贴到下方即可直接同步。')
+      .setHeading();
 
-    // Method 2: Paste exported credential JSON (quick multi-device setup)
-    el.createEl('h3', { text: '方式二：粘贴同步凭证连接（免输 Client ID/Secret）' });
-    el.createEl('p', {
-      cls: 'drive-status',
-      text: '在已登录的电脑端点击「导出跨设备凭证」，粘贴到下方即可直接同步。',
-    });
     const area = el.createEl('textarea', {
       cls: 'drive-on-click-textarea',
       attr: { placeholder: '{"type":"drive-on-click-oauth-v1","id":"...","secret":"...","refresh":"..."}' },
@@ -1404,35 +1049,6 @@ class ConnectModal extends Modal {
         button.setDisabled(false);
       }
     }));
-
-    // Method 3 (Desktop-only): Classic Desktop App JSON loopback
-    if (!Platform.isMobile) {
-      el.createEl('hr');
-      el.createEl('h3', { text: '方式三：电脑端选择桌面 OAuth JSON（本机回环授权）' });
-      const field = el.createEl('input', {
-        attr: { type: 'file', accept: '.json,application/json', 'aria-label': 'OAuth 客户端 JSON' },
-      });
-      const deskStatus = el.createEl('p', { cls: 'drive-status', attr: { role: 'status' } });
-      new Setting(el).addButton(button => button.setButtonText('用桌面 JSON 在浏览器授权').onClick(async () => {
-        const file = field.files?.[0];
-        if (!file || file.size > 65_536) {
-          deskStatus.setText('请选择 OAuth 客户端 JSON 文件。');
-          return;
-        }
-        button.setDisabled(true);
-        deskStatus.setText('请在系统浏览器里完成授权…');
-        try {
-          this.controller = new AbortController();
-          await this.plugin.connectDesktopOAuth(readClient(await file.text()), this.controller.signal);
-          new Notice('已通过 Google 桌面 OAuth 连接。');
-          this.close();
-        } catch (error) {
-          deskStatus.setText(error.message);
-        } finally {
-          button.setDisabled(false);
-        }
-      }));
-    }
   }
 
   onClose() {
@@ -1462,9 +1078,9 @@ class LocalRootModal extends Modal {
 
     new Setting(el)
       .setName('本地映射文件夹')
-      .setDesc('将该本地文件夹与当前选定的 Google Drive 目录一一对应双向同步（自动忽略 .obsidian 与 _history）。')
+      .setDesc('将该本地文件夹与当前选定的 Google Drive 目录一一对应双向同步（自动忽略隐藏目录与 _history）。')
       .addDropdown(dd => {
-        dd.addOption('', '整个 Vault 根目录（不含 .obsidian）');
+        dd.addOption('', '整个 Vault 根目录');
         for (const folder of rootFolders) dd.addOption(folder, folder);
         if (selectedRoot && !rootFolders.includes(selectedRoot)) {
           dd.addOption(selectedRoot, selectedRoot);
@@ -1573,7 +1189,7 @@ class BulkModal extends Modal {
 }
 
 // ---------------------------------------------------------------------------
-// Native Obsidian Settings Tab (Remotely Save-style clean settings experience)
+// Native Obsidian Settings Tab (strictly follows Obsidian Setting.setHeading)
 // ---------------------------------------------------------------------------
 
 class DriveSettingTab extends PluginSettingTab {
@@ -1585,12 +1201,9 @@ class DriveSettingTab extends PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl('h2', { text: 'Google Drive 双向与按需同步' });
 
     const connectedText = this.plugin.api
-      ? (this.plugin.api.kind === 'oauth'
-        ? `已连接 Google Drive API${this.plugin.accountEmail ? `（${this.plugin.accountEmail}）` : ''}`
-        : `已连接 Windows 桌面版挂载盘（${this.plugin.api.root}）`)
+      ? `已连接 Google Drive${this.plugin.accountEmail ? `（${this.plugin.accountEmail}）` : ''}`
       : '未连接';
 
     const connSetting = new Setting(containerEl)
@@ -1599,9 +1212,7 @@ class DriveSettingTab extends PluginSettingTab {
       .addButton(b => b.setButtonText('打开同步面板').onClick(() => void this.plugin.show()));
 
     if (this.plugin.api) {
-      if (this.plugin.api.kind === 'oauth') {
-        connSetting.addButton(b => b.setButtonText('导出跨设备凭证').onClick(() => this.plugin.exportCredentialsDialog()));
-      }
+      connSetting.addButton(b => b.setButtonText('导出跨设备凭证').onClick(() => this.plugin.exportCredentialsDialog()));
       connSetting.addButton(b => b.setButtonText('断开连接').onClick(async () => {
         await this.plugin.disconnect();
         this.display();
@@ -1610,11 +1221,13 @@ class DriveSettingTab extends PluginSettingTab {
       connSetting.addButton(b => b.setButtonText('连接 / 登录').setCta().onClick(() => this.plugin.connectDialog()));
     }
 
-    containerEl.createEl('h3', { text: '三端一键 OAuth 登录配置（GitHub Pages 回调）' });
+    new Setting(containerEl)
+      .setName('OAuth 登录配置')
+      .setHeading();
 
     new Setting(containerEl)
-      .setName('OAuth 回调地址（GitHub Pages）')
-      .setDesc('需与 Google Cloud Web OAuth 客户端的 Authorized redirect URIs 完全一致。')
+      .setName('OAuth 回调地址')
+      .setDesc('需与 Google Cloud Web OAuth 客户端的 Authorised redirect URIs 完全一致。')
       .addText(t => t
         .setPlaceholder(DEFAULT_REDIRECT_URI)
         .setValue(this.plugin.settings.redirectUri)
@@ -1625,7 +1238,7 @@ class DriveSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Google OAuth Client ID')
-      .setDesc('保存在本机插件配置中（已加入 .gitignore，不会上传到 GitHub 或云盘）。')
+      .setDesc('仅保存在本机插件配置中，不会上传到云盘。')
       .addText(t => t
         .setPlaceholder('xxxx.apps.googleusercontent.com')
         .setValue(this.plugin.settings.oauthClientId)
@@ -1635,7 +1248,7 @@ class DriveSettingTab extends PluginSettingTab {
         }));
 
     new Setting(containerEl)
-      .setName('Google OAuth Client Secret')
+      .setName('Google OAuth Client secret')
       .setDesc('与上方 Client ID 配套的密钥。')
       .addText(t => {
         t.inputEl.type = 'password';
@@ -1649,7 +1262,7 @@ class DriveSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('一键登录 Google 账号')
-      .setDesc('填好上方 Client ID 和 Secret 后，在 Windows / Android / iPad 上直接点此按钮走系统浏览器登录。')
+      .setDesc('填好上方 Client ID 和 Secret 后，在桌面、Android 和 iPad 上直接点此按钮走浏览器登录。')
       .addButton(b => b.setButtonText('浏览器一键登录').setCta().onClick(async () => {
         b.setDisabled(true);
         try {
@@ -1666,7 +1279,9 @@ class DriveSettingTab extends PluginSettingTab {
         }
       }));
 
-    containerEl.createEl('h3', { text: '同步策略与历史版本保护' });
+    new Setting(containerEl)
+      .setName('同步策略与历史版本保护')
+      .setHeading();
 
     const scope = this.plugin.scope();
     new Setting(containerEl)
@@ -1705,7 +1320,7 @@ class DriveSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('删除保护与冲突双版本')
-      .setDesc('本插件默认绝不自动删除云端或本地任何文件；两端同时修改时永远保留本地文件 + [Drive 冲突] 云端副本。');
+      .setDesc('本插件默认绝不自动删除云端或本地任何文件；两端同时修改时永远保留本地文件与 [Drive 冲突] 云端副本。');
   }
 }
 
@@ -1782,7 +1397,7 @@ class DriveView extends ItemView {
         const scope = this.plugin.scope();
         const relFolder = scope ? this.relFolderForCurrentView(scope) : null;
         if (!scope || relFolder === null || !isSyncableCloud(file)) {
-          await api.openWeb(file);
+          api.openWeb(file);
           return;
         }
         const relPath = relFolder ? `${relFolder}/${file.name}` : file.name;
@@ -1800,31 +1415,20 @@ class DriveView extends ItemView {
     const el = this.contentEl;
     el.empty();
     el.addClass('drive-on-click');
-    el.createEl('h2', { text: 'Google Drive 同步', cls: 'drive-heading' });
+    el.createDiv({ text: 'Google Drive 同步', cls: 'drive-heading' });
 
     if (!this.plugin.api) {
       el.createEl('p', {
-        text: '使用你的 Google 账号一键登录，即可在 Windows / Android / iPad 间双向同步整个 Garten 知识库。',
+        text: '使用你的 Google 账号一键登录，即可在桌面、Android 和 iPad 间双向同步笔记库。',
       });
       const stack = el.createDiv({ cls: 'drive-on-click-login-stack' });
       const loginBtn = stack.createEl('button', { text: '一键登录 / 导入凭证', cls: 'mod-cta' });
       loginBtn.addEventListener('click', () => this.plugin.connectDialog());
-      if (!Platform.isMobile) {
-        const mountBtn = stack.createEl('button', { text: '使用 Windows Google Drive 桌面版 (G: 盘)' });
-        mountBtn.addEventListener('click', async () => {
-          mountBtn.disabled = true;
-          try { await this.plugin.connectMounted(); }
-          catch (error) { new Notice(error.message); }
-          finally { mountBtn.disabled = false; }
-        });
-      }
       return;
     }
 
     const scope = this.plugin.scope();
-    const modeName = this.plugin.api.kind === 'oauth'
-      ? `OAuth API${this.plugin.accountEmail ? ` · ${this.plugin.accountEmail}` : ''}`
-      : 'Windows 桌面版挂载盘';
+    const modeName = `OAuth API${this.plugin.accountEmail ? ` · ${this.plugin.accountEmail}` : ''}`;
     const meta = el.createDiv({ cls: 'drive-meta' });
     meta.createDiv({ text: `连接：${modeName}` });
     if (scope) {
@@ -1871,7 +1475,7 @@ class DriveView extends ItemView {
       const conflicts = this.plugin.getConflicts(scope);
       if (conflicts.length) {
         const cBox = el.createDiv({ cls: 'drive-meta' });
-        cBox.createDiv({ text: `⚠ 有 ${conflicts.length} 个同步冲突待确认（已保留双版本）：` });
+        cBox.createDiv({ text: `有 ${conflicts.length} 个同步冲突待确认（已保留双版本）：` });
         for (const rec of conflicts.slice(0, 10)) {
           const row = cBox.createDiv({ cls: 'drive-meta-row' });
           row.createSpan({ text: rec.path });
@@ -1883,7 +1487,7 @@ class DriveView extends ItemView {
     }
 
     if (!this.entries.length && !this.loading && !this.error) {
-      el.createEl('p', { text: '此云端文件夹为空。可点「全量对齐」把本地 Garten 笔记上传到这里。' });
+      el.createEl('p', { text: '此云端文件夹为空。可点「全量对齐」把本地笔记上传到这里。' });
     }
 
     for (const file of this.entries) {
@@ -1914,17 +1518,13 @@ class DriveView extends ItemView {
     }
 
     const footer = el.createDiv({ cls: 'drive-actions-footer' });
-    if (this.plugin.api.kind === 'oauth') {
-      footer.createEl('button', { text: '导出跨设备凭证' }).addEventListener('click', () => this.plugin.exportCredentialsDialog());
-    } else if (!Platform.isMobile) {
-      footer.createEl('button', { text: '切换为 OAuth（三端互通）' }).addEventListener('click', () => this.plugin.connectDialog());
-    }
+    footer.createEl('button', { text: '导出跨设备凭证' }).addEventListener('click', () => this.plugin.exportCredentialsDialog());
     footer.createEl('button', { text: '断开/切换账号' }).addEventListener('click', () => void this.plugin.disconnect());
   }
 }
 
 // ---------------------------------------------------------------------------
-// Main Plugin Class: DriveOnClick v3.0.0
+// Main Plugin Class: DriveOnClick v3.1.0 (100% Pure Obsidian + Web Standards)
 // ---------------------------------------------------------------------------
 
 class DriveOnClick extends Plugin {
@@ -1949,13 +1549,13 @@ class DriveOnClick extends Plugin {
       this.selectedFolder.syncMode = Platform.isMobile ? 'notes' : 'all';
     }
 
+    // Clear legacy desktop mount flag cleanly if upgrading from v1/v2
+    if (this.app.loadLocalStorage(LEGACY_MOUNTED)) {
+      this.app.saveLocalStorage(LEGACY_MOUNTED, null);
+    }
+
     const secretRaw = this.readStoredSecret();
-    const mounted = !Platform.isMobile ? this.app.loadLocalStorage(MOUNTED) : null;
-    if (mounted) {
-      this.api = new MountedDrive(mounted);
-      this.account = `desktop:${mounted.toLowerCase()}`;
-      this.accountEmail = mounted;
-    } else if (secretRaw) {
+    if (secretRaw) {
       try {
         const credentials = JSON.parse(secretRaw);
         this.account = credentials.account;
@@ -1964,7 +1564,6 @@ class DriveOnClick extends Plugin {
       } catch { /* Damaged credentials can be replaced from ConnectModal */ }
     }
 
-    // Register obsidian://drive-on-click deep-link handler for Windows / Android / iPad OAuth!
     this.registerObsidianProtocolHandler(PROTOCOL_ACTION, params => {
       void this.handleOAuthProtocolCallback(params);
     });
@@ -2006,7 +1605,6 @@ class DriveOnClick extends Plugin {
     const mins = Number(this.settings.autoSyncMinutes);
     if (mins > 0) {
       this.autoSyncTimerId = window.setInterval(() => void this.sync(false), mins * 60_000);
-      this.registerInterval(this.autoSyncTimerId);
     }
   }
 
@@ -2048,14 +1646,14 @@ class DriveOnClick extends Plugin {
   }
 
   // -------------------------------------------------------------------------
-  // Cross-Platform Protocol OAuth (GitHub Pages -> obsidian://drive-on-click)
+  // Cross-Platform Protocol OAuth (Static Callback -> obsidian://drive-on-click)
   // -------------------------------------------------------------------------
 
   cancelPendingOAuth(reason = 'Google 授权已取消。') {
     if (!this.pendingOAuth) return;
     const p = this.pendingOAuth;
     this.pendingOAuth = null;
-    clearTimeout(p.timer);
+    window.clearTimeout(p.timer);
     p.signal?.removeEventListener('abort', p.onAbort);
     p.reject(new DriveError(reason));
   }
@@ -2070,7 +1668,7 @@ class DriveOnClick extends Plugin {
     const authUrl = buildGoogleAuthUrl({ clientId: client.id, redirectUri, state, challenge });
 
     const code = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = window.setTimeout(() => {
         if (this.pendingOAuth?.state === state) {
           this.pendingOAuth = null;
           reject(new DriveError('Google 授权超时（5 分钟未返回 Obsidian），请重试。'));
@@ -2079,7 +1677,7 @@ class DriveOnClick extends Plugin {
 
       const onAbort = () => {
         if (this.pendingOAuth?.state === state) {
-          clearTimeout(timer);
+          window.clearTimeout(timer);
           this.pendingOAuth = null;
           reject(new DriveError('Google 授权已取消。'));
         }
@@ -2112,7 +1710,7 @@ class DriveOnClick extends Plugin {
       return;
     }
     this.pendingOAuth = null;
-    clearTimeout(pending.timer);
+    window.clearTimeout(pending.timer);
     pending.signal?.removeEventListener('abort', pending.onAbort);
     if (params.error || !params.code) {
       pending.reject(new DriveError(`Google 授权未完成${params.error ? `（${params.error}）` : ''}。`));
@@ -2173,7 +1771,7 @@ class DriveOnClick extends Plugin {
     const nextRoot = cleanLocalRoot(localRoot);
     const nextMode = syncMode === 'notes' ? 'notes' : 'all';
     if (scope.localRoot !== nextRoot || scope.syncMode !== nextMode) {
-      scope.changesToken = ''; // Re-align cleanly on next sync when localRoot or mode changes
+      scope.changesToken = '';
     }
     scope.localRoot = nextRoot;
     scope.syncMode = nextMode;
@@ -2244,8 +1842,8 @@ class DriveOnClick extends Plugin {
   }
 
   exportCredentialsDialog() {
-    if (!this.api || this.api.kind !== 'oauth') {
-      new Notice('请先通过 Google OAuth 登录后，再导出跨设备凭证。');
+    if (!this.api) {
+      new Notice('请先登录 Google 账号后，再导出跨设备凭证。');
       return;
     }
     const { id, secret, refresh, account } = this.api.credentials;
@@ -2264,7 +1862,6 @@ class DriveOnClick extends Plugin {
 
   async disconnect() {
     await this.enqueue(async () => {
-      this.app.saveLocalStorage(MOUNTED, null);
       await this.writeStoredSecret('');
       this.api = null;
       this.account = '';
@@ -2273,25 +1870,6 @@ class DriveOnClick extends Plugin {
     });
     this.refreshViews();
     new Notice('已断开 Google Drive 连接。');
-  }
-
-  async connectMounted() {
-    const api = await MountedDrive.find();
-    const acct = await api.account();
-    await this.enqueue(async () => {
-      this.app.saveLocalStorage(MOUNTED, api.root);
-      this.account = acct.id;
-      this.accountEmail = acct.email;
-      this.api = api;
-      this.syncStatus = '';
-    });
-    await this.reloadViews();
-  }
-
-  async connectDesktopOAuth(client, signal) {
-    const tokens = await authorizeDesktopLoopback(client, signal);
-    if (!tokens.refresh_token) throw new DriveError('Google 未授权持续同步，请重新连接。');
-    await this.activateOAuthCredentials({ ...client, refresh: tokens.refresh_token }, tokens, signal);
   }
 
   async connectImported(credentials) {
@@ -2311,7 +1889,6 @@ class DriveOnClick extends Plugin {
     signal?.throwIfAborted();
     await this.enqueue(async () => {
       signal?.throwIfAborted();
-      this.app.saveLocalStorage(MOUNTED, null);
       await this.writeStoredSecret(JSON.stringify(credentials));
       this.account = acct.id;
       this.accountEmail = acct.email;
@@ -2575,7 +2152,7 @@ class DriveOnClick extends Plugin {
     if (replaced && previousText !== null && previousText !== text) {
       try {
         await this.backupLocalNoteToHistory(local, previousText, scope);
-      } catch { /* Non-fatal: never block sync if history backup fails */ }
+      } catch { /* Non-fatal */ }
     }
     return replaced;
   }
@@ -2604,12 +2181,7 @@ class DriveOnClick extends Plugin {
       throw new DriveError('文件在同步过程中有新改动，请重新同步。', 412);
     }
     this.requireScope(scope);
-    try {
-      return await this.api.upload(latest.file, latest.etag, u8, signal);
-    } catch (error) {
-      if (error.driveCopy) await this.preserveConflict(record, latest.file, error.driveCopy);
-      throw error;
-    }
+    return this.api.upload(latest.file, latest.etag, u8, signal);
   }
 
   async syncOne(record, scope, prefetchedCloud = null, signal = null) {
@@ -2753,7 +2325,7 @@ class DriveOnClick extends Plugin {
       const scope = plan.scope;
       this.requireScope(scope);
       let startToken = '';
-      if (this.api.kind === 'oauth' && typeof this.api.getStartPageToken === 'function') {
+      if (typeof this.api.getStartPageToken === 'function') {
         try { startToken = await this.api.getStartPageToken(signal); } catch { /* Optional */ }
       }
 
@@ -2830,7 +2402,6 @@ class DriveOnClick extends Plugin {
         scope.followNew = true;
         scope.scannedAt = Date.now();
         if (startToken && res.failed === 0) {
-          // Advance past our own uploads so next incremental sync starts cleanly
           try { scope.changesToken = await this.api.getStartPageToken(signal); }
           catch { scope.changesToken = startToken; }
         }
@@ -2841,21 +2412,16 @@ class DriveOnClick extends Plugin {
     });
   }
 
-  // Fast incremental sync using Google Drive Changes API + local mtime/size scan!
   async syncIncrementalViaChanges(scope, signal, stats) {
     let problem = '';
     const { changes, newStartPageToken } = await this.api.listChanges(scope.changesToken, signal);
     const folderMetaCache = new Map();
     const handledCloudIds = new Set();
 
-    // 1. Process cloud changes (typically 0 to a few items!)
     for (const ch of changes) {
       if (signal.aborted || this.scope() !== scope) return problem;
       const file = ch.file;
-      if (ch.removed || !file || file.trashed) {
-        // Safe preservation: never delete local files when cloud removes them
-        continue;
-      }
+      if (ch.removed || !file || file.trashed) continue;
       if (file.mimeType === FOLDER_MIME || file.shortcutDetails || !isSyncableCloud(file)) continue;
       handledCloudIds.add(file.id);
 
@@ -2874,7 +2440,6 @@ class DriveOnClick extends Plugin {
         continue;
       }
 
-      // Untracked cloud file: check if it lives inside our synced folder
       try {
         const rel = await this.api.getRelPathInScope(file, scope.folder, folderMetaCache, signal);
         if (!rel) continue;
@@ -2898,7 +2463,6 @@ class DriveOnClick extends Plugin {
       }
     }
 
-    // 2. Process local changes & newly created local files in milliseconds
     const trackedByPath = new Map();
     for (const e of this.tracked) {
       if (e.account === this.account && e.scopeId === scope.folder.id && !e.detached) {
@@ -2929,7 +2493,6 @@ class DriveOnClick extends Plugin {
           if (error.status === 401) return problem;
         }
       } else {
-        // Brand-new local file! Upload to Drive
         try {
           await this.uploadNewLocal(loc.file, loc.rel, scope, folderIdsCache, signal);
           stats.uploaded++;
@@ -2943,7 +2506,6 @@ class DriveOnClick extends Plugin {
 
     this.saveTracked();
     if (!stats.failed && newStartPageToken) {
-      // If we uploaded/updated files, advance token so next poll doesn't re-fetch our own writes
       if (stats.uploaded || stats.updated) {
         try { scope.changesToken = await this.api.getStartPageToken(signal); }
         catch { scope.changesToken = newStartPageToken; }
@@ -2977,13 +2539,11 @@ class DriveOnClick extends Plugin {
       const stats = { clean: 0, uploaded: 0, downloaded: 0, updated: 0, conflict: 0, failed: 0 };
       let problem = '';
 
-      // Fast path: Google Drive Changes API incremental sync!
-      if (this.api.kind === 'oauth' && scope.changesToken && typeof this.api.listChanges === 'function') {
+      if (scope.changesToken && typeof this.api.listChanges === 'function') {
         try {
           problem = await this.syncIncrementalViaChanges(scope, signal, stats);
         } catch (error) {
           if (error.status === 400 || error.status === 410) {
-            // Expired token -> clear and fall back to full scan below
             scope.changesToken = '';
             this.app.saveLocalStorage(SYNC_FOLDER, scope);
           } else {
@@ -2993,7 +2553,6 @@ class DriveOnClick extends Plugin {
         }
       }
 
-      // Fallback / Initial full scan (or MountedDrive)
       if (!scope.changesToken && stats.failed === 0) {
         const shouldFullScan = manual || (scope.followNew && Date.now() - (scope.scannedAt || 0) >= FOLDER_CHECK_MS);
         if (shouldFullScan) {
@@ -3039,7 +2598,7 @@ class DriveOnClick extends Plugin {
             }
             this.saveTracked();
             scope.scannedAt = Date.now();
-            if (this.api.kind === 'oauth' && stats.failed === 0 && typeof this.api.getStartPageToken === 'function') {
+            if (stats.failed === 0 && typeof this.api.getStartPageToken === 'function') {
               try { scope.changesToken = await this.api.getStartPageToken(signal); } catch { /* Optional */ }
             }
             this.app.saveLocalStorage(SYNC_FOLDER, scope);
@@ -3093,31 +2652,3 @@ class DriveOnClick extends Plugin {
 }
 
 module.exports = DriveOnClick;
-module.exports._test = {
-  DEFAULT_REDIRECT_URI,
-  md5Hex,
-  sha256Hex,
-  sha256Base64Url,
-  toBase64Url,
-  fromBase64Url,
-  utf8Encode,
-  utf8Decode,
-  utf8DecodeStrict,
-  bytesEqual,
-  concatBytes,
-  validateClientPair,
-  validateRedirectUri,
-  buildGoogleAuthUrl,
-  readClient,
-  readImportedCredentials,
-  localName,
-  cleanLocalRoot,
-  toVaultPath,
-  toRelPath,
-  isHistoryRelPath,
-  guessMimeType,
-  DriveApi,
-  MountedDrive,
-  scanDrive,
-  scanLocal,
-};
