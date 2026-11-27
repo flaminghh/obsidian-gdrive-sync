@@ -4,13 +4,14 @@ Cross-platform (**Windows, macOS, Linux, Android, and iOS/iPadOS**) bidirectiona
 
 ## Features
 
-- **Cross-platform OAuth 2.0 (PKCE) login**: Uses the `obsidian://drive-on-click` protocol callback together with a transparent, self-hostable static redirect page (`docs/oauth-callback.html`) so desktop, Android, and iPad share the same sign-in flow. Also supports exporting and importing credentials between your own devices.
-- **Fast incremental sync via Google Drive Changes API**: After initial alignment, routine syncs fetch only cloud changes (`changes.list`) combined with local `mtime`/`size` fast-path checks—scaling cleanly to vaults with thousands of notes and gigabytes of PDFs and images.
+- **Cross-platform OAuth 2.0 (PKCE) sign-in**: Uses the `obsidian://drive-on-click` protocol callback with a transparent, self-hostable static redirect page (`docs/oauth-callback.html`) so desktop, Android, and iPad share the same sign-in flow. Also supports exporting and importing credentials between your own devices.
+- **Fast incremental sync via Google Drive Changes API**: After initial alignment, routine syncs poll only cloud changes (`changes.list`) combined with local `mtime`/`size` fast-path checks—scaling cleanly to vaults with thousands of notes and gigabytes of PDFs and media.
+- **Native status bar menu & sync activity log**: Click the bottom-right status bar icon on desktop to view live sync state, total vault storage usage (notes, PDFs, media), open the persistent **Sync activity** log, toggle auto-sync, or jump straight to plugin settings.
 - **Mobile lightweight mode (on-demand attachments)**: Automatically syncs Markdown/Canvas/Base notes bidirectionally while letting you download large PDFs and images on demand from the Drive sidebar to save mobile storage.
 - **Data-safety first**:
   - Never auto-deletes local or cloud files.
   - Backs up previous local Markdown notes to `_history/` before applying a newer cloud revision (excluded from upload).
-  - Preserves both versions (`[Drive 冲突 <hash>]`) whenever both sides were modified concurrently, with a touch-friendly conflict modal.
+  - Preserves both versions (`[Drive Conflict <hash>]`) whenever both sides were modified concurrently, with a touch-friendly conflict modal.
 
 ---
 
@@ -29,10 +30,10 @@ Cross-platform (**Windows, macOS, Linux, Android, and iOS/iPadOS**) bidirectiona
 ### 2. Connect & Sync in Obsidian
 
 1. Open **Settings -> Drive on Click** (or open the right sidebar Drive view).
-2. Enter your **Client ID** and **Client Secret**, verify the callback URL, and click **Sign in with Google** (一键登录 Google 账号).
-3. Browse to a folder in your Google Drive and click **设为同步目录** (Set sync folder).
-4. Click **目录/模式** (Folder/Mode) to select your local mapped folder (e.g., `Garten` or entire vault) and choose **All files** (desktop) or **Lightweight notes-only** (mobile/iPad).
-5. Click **全量对齐** (Full alignment) once to match existing files by MD5 without redundant uploads and activate Changes API incremental sync.
+2. Enter your **Client ID** and **Client secret**, verify the redirect URL, and click **Sign in with Google**.
+3. Browse to a folder in your Google Drive and click **Set as sync folder**.
+4. Click **Folder/mode** to select your local mapped folder (e.g., entire vault or a subfolder) and choose **All files** (desktop) or **Lightweight: notes only** (mobile/iPad).
+5. Click **Full sync** once to match existing files by MD5 without redundant uploads and activate Changes API incremental sync.
 
 ---
 
@@ -44,12 +45,3 @@ Cross-platform (**Windows, macOS, Linux, Android, and iOS/iPadOS**) bidirectiona
   - User-configured static OAuth callback page (default `https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html`, full source in `docs/oauth-callback.html`): Runs 100% client-side in your browser solely to redirect the OAuth `code` and `state` back to `obsidian://drive-on-click`. It does not log, store, or transmit any tokens or user data.
 - **No telemetry or third-party servers**: All note and attachment data flows directly between your device and Google Drive. Your OAuth credentials are stored strictly locally on your device.
 - **Privacy policy**: See [docs/privacy.html](docs/privacy.html).
-
----
-
-## 中文使用说明
-
-1. 在 Google Cloud 创建 **Web 应用** OAuth 客户端，将回调地址设为 `https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html`（并在 Audience 发布到生产模式避免 7 天过期）。
-2. 在插件设置中填入 Client ID / Client Secret，点击「**一键登录 Google 账号**」即可在 Windows / Android / iPad 三端直接通过浏览器完成登录（也支持「导出跨设备凭证」复制到其他设备）。
-3. 进入云端目标目录点「**设为同步目录**」，在「**目录/模式**」确认本地映射目录与模式（手机/iPad 推荐默认「轻量模式：仅自动下载笔记」），首次点「**全量对齐**」后即可享受 Changes API 秒级增量同步。
-4. **安全机制**：绝不自动删文件；云端覆盖本地 `.md` 前自动备份旧版到 `_history/`；双端冲突保留双版本，点击「冲突」按钮即可对比合并。

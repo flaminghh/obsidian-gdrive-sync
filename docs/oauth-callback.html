@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Drive on Click OAuth Callback</title>
+  <title>Drive on Click — OAuth Callback</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -35,7 +35,7 @@
       place-items: center;
       background: var(--bg);
       color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       padding: 20px;
       box-sizing: border-box;
     }
@@ -69,10 +69,10 @@
 </head>
 <body>
   <main class="card">
-    <h1 id="title">正在返回 Obsidian…</h1>
-    <p id="msg">已收到 Google 授权结果，正在尝试自动唤起 Obsidian 完成登录。</p>
-    <a id="openBtn" class="btn" href="#" style="display:none;">返回 Obsidian 完成登录 / Return to Obsidian</a>
-    <p class="hint">Static client-side redirect page. No tokens or personal data are stored or transmitted. You can close this tab afterwards.</p>
+    <h1 id="title">Returning to Obsidian…</h1>
+    <p id="msg">Authorization received. Attempting to open Obsidian automatically.</p>
+    <a id="openBtn" class="btn" href="#" style="display:none;">Return to Obsidian</a>
+    <p class="hint">Static client-side redirect page. No tokens or personal data are logged, stored, or transmitted. You may close this tab afterwards.</p>
   </main>
   <script>
     (() => {
@@ -86,7 +86,7 @@
 
       if (!code && !error) {
         titleEl.textContent = 'Drive on Click OAuth Callback';
-        msgEl.textContent = 'Start sign-in from inside the Obsidian Drive on Click plugin. / 请在 Obsidian 插件内发起 Google 登录。';
+        msgEl.textContent = 'Start sign-in from inside the Obsidian Drive on Click plugin.';
         return;
       }
 
@@ -100,12 +100,12 @@
       btnEl.style.display = 'inline-block';
 
       if (error) {
-        titleEl.textContent = 'Google 授权未完成';
-        msgEl.textContent = `Google returned error: ${error}. Please return to Obsidian and try again.`;
+        titleEl.textContent = 'Google authorization failed';
+        msgEl.textContent = `Google returned error: ${error}. Return to Obsidian to try again.`;
         msgEl.className = 'err';
       } else {
-        titleEl.textContent = '授权成功，正在返回 Obsidian';
-        msgEl.textContent = '如果浏览器没有自动跳转，请点击下方按钮返回 Obsidian 完成登录。';
+        titleEl.textContent = 'Signed in — returning to Obsidian';
+        msgEl.textContent = 'If Obsidian did not open automatically, click the button below.';
         window.location.replace(deepLink);
       }
 
