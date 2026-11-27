@@ -1,0 +1,121 @@
+.drive-on-click .drive-heading {
+  margin: 0 0 10px;
+  font-size: var(--font-ui-large);
+}
+
+.drive-on-click .drive-meta {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.drive-on-click .drive-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.drive-on-click .drive-toolbar,
+.drive-on-click .drive-entry-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.drive-on-click .drive-toolbar {
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.drive-on-click .drive-location,
+.drive-on-click .drive-status {
+  margin: 6px 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  overflow-wrap: anywhere;
+}
+
+.drive-on-click .drive-entry-row {
+  width: 100%;
+  margin: 2px 0;
+}
+
+.drive-on-click .drive-entry {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 36px;
+  height: auto;
+  padding: 6px 8px;
+  justify-content: flex-start;
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+}
+
+.drive-on-click .drive-entry:hover {
+  background: var(--background-modifier-hover);
+}
+
+.drive-on-click .drive-entry .svg-icon {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.drive-on-click .drive-entry-name {
+  overflow-wrap: anywhere;
+}
+
+.drive-on-click .drive-entry-state {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.drive-on-click .drive-conflict-btn {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-on-accent);
+  background: var(--text-error);
+}
+
+.drive-on-click .drive-actions-footer {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--background-modifier-border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.drive-on-click-textarea {
+  width: 100%;
+  min-height: 110px;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  margin: 8px 0;
+}
+
+.drive-on-click-login-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.is-mobile .drive-on-click .drive-entry,
+.is-mobile .drive-on-click .drive-toolbar button,
+.is-mobile .drive-on-click .drive-conflict-btn {
+  min-height: 44px;
+}

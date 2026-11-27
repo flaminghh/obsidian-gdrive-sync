@@ -1,0 +1,11 @@
+# Never commit local Obsidian plugin data or Google OAuth secrets!
+data.json
+*client_secret*.json
+*credentials*.json
+*.secret
+*.key
+.env
+.env.*
+node_modules/
+.DS_Store
+Thumbs.db
