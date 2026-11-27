@@ -21,6 +21,7 @@ const TRACKED = 'drive-on-click-files';
 const LEGACY_MOUNTED = 'drive-on-click-mounted';
 const SYNC_FOLDER = 'drive-on-click-sync-folder';
 const SYNC_LOG = 'drive-on-click-sync-log';
+const CLOUD_INDEX = 'drive-on-click-cloud-index';
 const MAX_SYNC_LOGS = 200;
 const DRIVE_ROOT = { id: 'root', name: 'My Drive' };
 const DEFAULT_REDIRECT_URI = 'https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html';
@@ -61,11 +62,11 @@ const textDecoder = new TextDecoder('utf-8');
 const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
 function maxBytes() {
-  return Platform.isMobile ? 32 * 1024 * 1024 : 64 * 1024 * 1024;
+  return Platform.isMobile ? 80 * 1024 * 1024 : 100 * 1024 * 1024;
 }
 
 function maxBytesLabel() {
-  return Platform.isMobile ? '32 MB' : '64 MB';
+  return Platform.isMobile ? '80 MB' : '100 MB';
 }
 
 class DriveError extends Error {
@@ -777,6 +778,59 @@ class DriveApi {
     return created;
   }
 
+  async findChild(parentId, name, wantFolder, signal) {
+    const safeParent = String(parentId || '').replace(/['\\]/g, '\\$&');
+    const safeName = String(name || '').replace(/['\\]/g, '\\$&');
+    const mimeClause = wantFolder
+      ? ` and mimeType = '${FOLDER_MIME}'`
+      : ` and mimeType != '${FOLDER_MIME}'`;
+    const url = new URL(FILES_API);
+    url.search = new URLSearchParams({
+      q: `trashed = false and '${safeParent}' in parents and name = '${safeName}'${mimeClause}`,
+      pageSize: '5',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+      fields: `files(${FILE_FIELDS})`,
+    });
+    const data = parseJsonBytes((await this.call(url, { signal })).bytes);
+    return data.files?.[0] || null;
+  }
+
+  async findByRelPath(rootFolder, relPath, folderCache = new Map(), signal) {
+    const segments = String(relPath || '').split('/').filter(Boolean);
+    if (!segments.length) return null;
+    let parentId = rootFolder.id;
+    let curRel = '';
+    for (let i = 0; i < segments.length - 1; i++) {
+      const seg = segments[i];
+      curRel = curRel ? `${curRel}/${seg}` : seg;
+      if (folderCache.has(curRel)) {
+        parentId = folderCache.get(curRel);
+        continue;
+      }
+      const folder = await this.findChild(parentId, seg, true, signal);
+      if (!folder) return null;
+      folderCache.set(curRel, folder.id);
+      parentId = folder.id;
+    }
+    const fileName = segments[segments.length - 1];
+    return this.findChild(parentId, fileName, false, signal);
+  }
+
+  async findFilesByName(name, signal) {
+    const safeName = String(name || '').replace(/['\\]/g, '\\$&');
+    const url = new URL(FILES_API);
+    url.search = new URLSearchParams({
+      q: `trashed = false and name = '${safeName}' and mimeType != '${FOLDER_MIME}'`,
+      pageSize: '20',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+      fields: `files(${FILE_FIELDS})`,
+    });
+    const data = parseJsonBytes((await this.call(url, { signal })).bytes);
+    return Array.isArray(data.files) ? data.files : [];
+  }
+
   openWeb(file) {
     openDriveWeb(file);
   }
@@ -903,11 +957,73 @@ function computeVaultStorage(vault) {
 }
 
 function localName(name) {
-  let safe = name.replace(/[<>:"/\\|?*\u0000-\u001f#[\]^]/g, '-').replace(/^\.+|[. ]+$/g, '').trim();
+  let safe = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').replace(/^\.+|[. ]+$/g, '').trim();
   if (!safe) safe = 'Untitled';
   if (/^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(safe)) safe = `_${safe}`;
   const extension = safe.match(/\.[a-z\d]{1,10}$/i)?.[0] ?? '';
-  return [...safe.slice(0, safe.length - extension.length)].slice(0, 72).join('') + extension;
+  return [...safe.slice(0, safe.length - extension.length)].slice(0, 220).join('') + extension;
+}
+
+function safeDecodeUriComponent(raw) {
+  const s = String(raw ?? '');
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s.replace(/%([0-9a-fA-F]{2})/g, (m, hex) => {
+      try { return decodeURIComponent(m); } catch { return m; }
+    });
+  }
+}
+
+function parseLinkTarget(linktext) {
+  const str = String(linktext || '').trim();
+  const hashIdx = str.indexOf('#');
+  const rawPath = hashIdx >= 0 ? str.slice(0, hashIdx) : str;
+  const subpath = hashIdx >= 0 ? str.slice(hashIdx) : '';
+  const decodedPath = safeDecodeUriComponent(rawPath).replace(/\\/g, '/').trim();
+  return { rawPath, decodedPath, subpath };
+}
+
+function resolveVaultLinkPath(decodedPath, sourcePath) {
+  if (!decodedPath) return { vaultPath: '', escaped: false, fileName: '' };
+  const clean = decodedPath.replace(/^\/+/, '');
+  const parts = [];
+  let escaped = false;
+
+  if (decodedPath.startsWith('/')) {
+    for (const seg of clean.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (parts.length) parts.pop();
+        else escaped = true;
+      } else {
+        parts.push(seg);
+      }
+    }
+  } else {
+    const srcNorm = normalizePath(sourcePath || '');
+    const slash = srcNorm.lastIndexOf('/');
+    const baseParts = slash >= 0 ? srcNorm.slice(0, slash).split('/').filter(Boolean) : [];
+    parts.push(...baseParts);
+    for (const seg of decodedPath.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (parts.length) parts.pop();
+        else escaped = true;
+      } else {
+        parts.push(seg);
+      }
+    }
+  }
+
+  const vaultPath = parts.join('/');
+  const fileName = parts.length ? parts[parts.length - 1] : decodedPath.split('/').pop() || '';
+  return { vaultPath, escaped, fileName };
+}
+
+function isOnDemandAttachmentPath(decodedPath) {
+  if (!decodedPath || /^[a-z][a-z0-9+.-]*:/i.test(decodedPath)) return false;
+  return LOCAL_EXTENSIONS.test(decodedPath) && !NOTE_EXTENSIONS.test(decodedPath);
 }
 
 function cleanLocalRoot(raw) {
@@ -1282,7 +1398,7 @@ class LocalRootModal extends Modal {
 
     new Setting(el)
       .setName('Sync mode')
-      .setDesc('"All files" syncs notes, databases, images, and PDFs. "Lightweight" auto-downloads notes and .db study databases only while letting you download PDFs/images on demand; new local files always upload.')
+      .setDesc('"All files" syncs notes, databases, images, and PDFs. "Lightweight" auto-downloads notes and .db study databases only; clicking any undownloaded PDF or image link inside a note downloads and opens it on demand.')
       .addDropdown(dd => {
         dd.addOption('all', 'All files (recommended for desktop)');
         dd.addOption('notes', 'Lightweight: notes & .db only (recommended for mobile)');
@@ -1337,6 +1453,7 @@ class BulkModal extends Modal {
         status.setText(`Scanning Google Drive (${found} syncable files found)…`);
       }, scanOpts);
       if (signal.aborted) return;
+      this.plugin.saveCloudIndexFromScan(this.scope, cloud);
       const local = await scanLocal(this.app.vault, this.scope.localRoot, this.plugin.settings.historyFolder, scanOpts);
       const plan = this.plugin.buildBidirectionalPlan(this.scope, cloud, local);
 
@@ -1845,7 +1962,7 @@ class DriveView extends ItemView {
 }
 
 // ---------------------------------------------------------------------------
-// Main Plugin Class: DriveOnClick v3.3.0
+// Main Plugin Class: DriveOnClick v3.4.0
 // ---------------------------------------------------------------------------
 
 class DriveOnClick extends Plugin {
@@ -1863,6 +1980,9 @@ class DriveOnClick extends Plugin {
     this.autoSyncTimerId = null;
     this.accountEmail = '';
     this.statusBarEl = null;
+    this.onDemandDownloads = new Map();
+    this.cloudFolderCache = new Map();
+    this._origOpenLinkText = null;
 
     const rawData = (await this.loadData()) || {};
     this.data = rawData;
@@ -1871,6 +1991,7 @@ class DriveOnClick extends Plugin {
 
     this.tracked = this.app.loadLocalStorage(TRACKED) || [];
     this.selectedFolder = this.app.loadLocalStorage(SYNC_FOLDER);
+    this.cloudIndex = this.app.loadLocalStorage(CLOUD_INDEX) || null;
     if (this.selectedFolder && typeof this.selectedFolder.localRoot === 'undefined') {
       this.selectedFolder.localRoot = defaultLocalRoot(this.app.vault);
       this.selectedFolder.syncMode = Platform.isMobile ? 'notes' : 'all';
@@ -1912,6 +2033,7 @@ class DriveOnClick extends Plugin {
     this.addCommand({ id: 'sync-all', name: 'Open full sync and alignment', callback: () => this.bulkDialog() });
     this.addCommand({ id: 'sync-log', name: 'View sync activity', callback: () => this.syncLogDialog() });
 
+    this.installOnDemandLinkHook();
     this.registerEvent(this.app.vault.on('delete', file => this.detachLocal(file.path)));
     this.registerEvent(this.app.vault.on('rename', (_file, previousPath) => this.detachLocal(previousPath)));
     this.resetAutoSyncTimer();
@@ -1919,6 +2041,10 @@ class DriveOnClick extends Plugin {
   }
 
   onunload() {
+    if (this._origOpenLinkText && this.app?.workspace) {
+      this.app.workspace.openLinkText = this._origOpenLinkText;
+      this._origOpenLinkText = null;
+    }
     this.controller?.abort();
     this.cancelPendingOAuth();
     if (this.autoSyncTimerId !== null) {
@@ -2099,6 +2225,7 @@ class DriveOnClick extends Plugin {
       changesToken: '',
     };
     this.app.saveLocalStorage(SYNC_FOLDER, this.selectedFolder);
+    this.clearCloudIndex();
     this.syncStatus = '';
     this.refreshViews();
     new Notice(`Linked "${this.selectedFolder.localRoot || 'Entire vault'}" with Drive folder "${folder.name}".`);
@@ -2382,6 +2509,7 @@ class DriveOnClick extends Plugin {
       this.syncStatus = '';
       this.syncState = 'idle';
       this.syncDetail = '';
+      this.clearCloudIndex();
     });
     this.refreshViews();
     new Notice('Disconnected from Google Drive.');
@@ -2549,6 +2677,185 @@ class DriveOnClick extends Plugin {
     }
     const file = this.app.vault.getAbstractFileByPath(vaultPath);
     if (file instanceof TFile) await this.app.workspace.getLeaf('tab').openFile(file);
+  }
+
+  // -------------------------------------------------------------------------
+  // Cloud Catalog & On-Demand Attachment Download (Click PDF/Image in Note)
+  // -------------------------------------------------------------------------
+
+  clearCloudIndex() {
+    this.cloudIndex = null;
+    this.cloudFolderCache.clear();
+    this.app.saveLocalStorage(CLOUD_INDEX, null);
+  }
+
+  saveCloudIndexFromScan(scope, cloud) {
+    const byRel = {};
+    for (const item of cloud.files) {
+      const f = item.file;
+      byRel[item.rel] = [f.id, f.resourceKey || '', Number(f.size || 0), f.md5Checksum || '', f.version || ''];
+    }
+    this.cloudIndex = { account: this.account, scopeId: scope.folder.id, byRel };
+    this.cloudFolderCache = new Map(cloud.folderIds || []);
+    this.app.saveLocalStorage(CLOUD_INDEX, this.cloudIndex);
+  }
+
+  upsertCloudIndexEntry(scope, rel, file) {
+    if (!scope || !rel || !file?.id) return;
+    if (!this.cloudIndex || this.cloudIndex.account !== this.account || this.cloudIndex.scopeId !== scope.folder.id) {
+      this.cloudIndex = { account: this.account, scopeId: scope.folder.id, byRel: {} };
+    }
+    this.cloudIndex.byRel[rel] = [
+      file.id,
+      file.resourceKey || '',
+      Number(file.size || 0),
+      file.md5Checksum || '',
+      file.version || '',
+    ];
+    this.app.saveLocalStorage(CLOUD_INDEX, this.cloudIndex);
+  }
+
+  lookupCloudIndex(scope, relPath, fileName) {
+    if (!this.cloudIndex || this.cloudIndex.account !== this.account || this.cloudIndex.scopeId !== scope.folder.id) {
+      return null;
+    }
+    const byRel = this.cloudIndex.byRel || {};
+    const toFileObj = (rel, row) => ({
+      rel,
+      file: {
+        id: row[0],
+        resourceKey: row[1] || '',
+        size: String(row[2] || 0),
+        md5Checksum: row[3] || '',
+        version: row[4] || '',
+        name: rel.split('/').pop(),
+        capabilities: { canDownload: true, canEdit: true },
+      },
+    });
+    if (relPath && byRel[relPath]) {
+      return toFileObj(relPath, byRel[relPath]);
+    }
+    if (fileName) {
+      const suffix = `/${fileName}`;
+      for (const [rel, row] of Object.entries(byRel)) {
+        if (rel === fileName || rel.endsWith(suffix)) {
+          return toFileObj(rel, row);
+        }
+      }
+    }
+    return null;
+  }
+
+  async findCloudFileForOnDemand(scope, relPath, fileName, signal) {
+    // Tier 1: Instant local cloud catalog (0 API calls)
+    const indexed = this.lookupCloudIndex(scope, relPath, fileName);
+    if (indexed) return indexed;
+
+    // Tier 2: Direct path walk in Drive sync folder (1-3 lightweight API calls)
+    if (relPath && typeof this.api.findByRelPath === 'function') {
+      const direct = await this.api.findByRelPath(scope.folder, relPath, this.cloudFolderCache, signal);
+      if (direct && !direct.trashed && isSyncableCloud(direct)) {
+        this.upsertCloudIndexEntry(scope, relPath, direct);
+        return { rel: relPath, file: direct };
+      }
+    }
+
+    // Tier 3: Search by exact filename inside the sync folder (handles wikilinks or moved notes)
+    if (fileName && typeof this.api.findFilesByName === 'function') {
+      const candidates = await this.api.findFilesByName(fileName, signal);
+      const metaCache = new Map();
+      for (const cand of candidates) {
+        if (cand.trashed || !isSyncableCloud(cand)) continue;
+        const foundRel = await this.api.getRelPathInScope(cand, scope.folder, metaCache, signal);
+        if (!foundRel || isHistoryRelPath(foundRel, this.settings.historyFolder)) continue;
+        this.upsertCloudIndexEntry(scope, foundRel, cand);
+        return { rel: foundRel, file: cand };
+      }
+    }
+
+    return null;
+  }
+
+  installOnDemandLinkHook() {
+    if (!this.app?.workspace || typeof this.app.workspace.openLinkText !== 'function') return;
+    if (this._origOpenLinkText) return;
+    const orig = this.app.workspace.openLinkText;
+    this._origOpenLinkText = orig;
+    this.app.workspace.openLinkText = (linktext, sourcePath, newLeaf, openViewState) =>
+      this.handleOpenLinkText(orig, linktext, sourcePath, newLeaf, openViewState);
+  }
+
+  async openFileWithSubpath(file, subpath, newLeaf, openViewState) {
+    const leaf = this.app.workspace.getLeaf(newLeaf);
+    if (!leaf) return;
+    const state = openViewState ? { ...openViewState } : {};
+    if (subpath) {
+      state.eState = { ...(state.eState || {}), subpath };
+    }
+    await leaf.openFile(file, state);
+  }
+
+  async handleOpenLinkText(origOpenLinkText, linktext, sourcePath, newLeaf, openViewState) {
+    const workspace = this.app.workspace;
+    const { rawPath, decodedPath, subpath } = parseLinkTarget(linktext);
+    const effectiveSource = sourcePath || workspace.getActiveFile?.()?.path || '';
+
+    // Fast pass-through for external links, notes, or disconnected state
+    const scope = this.api ? this.scope() : null;
+    if (!scope || !isOnDemandAttachmentPath(decodedPath)) {
+      return origOpenLinkText.call(workspace, linktext, sourcePath, newLeaf, openViewState);
+    }
+
+    // Fast pass-through if attachment already exists locally
+    const metaDest = this.app.metadataCache?.getFirstLinkpathDest?.(decodedPath, effectiveSource) ||
+      (rawPath !== decodedPath ? this.app.metadataCache?.getFirstLinkpathDest?.(rawPath, effectiveSource) : null);
+    if (metaDest instanceof TFile) {
+      return origOpenLinkText.call(workspace, linktext, sourcePath, newLeaf, openViewState);
+    }
+
+    const { vaultPath, escaped, fileName } = resolveVaultLinkPath(decodedPath, effectiveSource);
+    if (!escaped && vaultPath) {
+      const directLocal = this.app.vault.getAbstractFileByPath(vaultPath);
+      if (directLocal instanceof TFile) {
+        return this.openFileWithSubpath(directLocal, subpath, newLeaf, openViewState);
+      }
+    }
+
+    // Not found locally -> download on demand from Google Drive!
+    const relPath = !escaped && vaultPath ? (toRelPath(scope.localRoot, vaultPath) || '') : '';
+    const dedupKey = `${scope.folder.id}:${relPath || fileName}`;
+    let task = this.onDemandDownloads.get(dedupKey);
+    if (!task) {
+      const loadingNotice = new Notice(`Downloading "${fileName || decodedPath}" from Google Drive…`, 0);
+      task = (async () => {
+        try {
+          const signal = this.controller.signal;
+          const found = await this.findCloudFileForOnDemand(scope, relPath, fileName, signal);
+          if (!found) {
+            throw new DriveError(`Attachment not found in Google Drive sync folder: ${fileName || decodedPath}`);
+          }
+          const record = await this.enqueue(() => this.openOrTrack(found.file, found.rel, scope, signal));
+          this.refreshViews();
+          return record;
+        } finally {
+          loadingNotice.hide?.();
+          this.onDemandDownloads.delete(dedupKey);
+        }
+      })();
+      this.onDemandDownloads.set(dedupKey, task);
+    }
+
+    try {
+      const record = await task;
+      const downloaded = this.app.vault.getAbstractFileByPath(record.path);
+      if (downloaded instanceof TFile) {
+        await this.openFileWithSubpath(downloaded, subpath, newLeaf, openViewState);
+      } else {
+        await origOpenLinkText.call(workspace, `${record.path}${subpath}`, effectiveSource, newLeaf, openViewState);
+      }
+    } catch (error) {
+      new Notice(error?.message || `Failed to download ${fileName || decodedPath}.`);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -3117,6 +3424,7 @@ class DriveOnClick extends Plugin {
           ? normalizePath(rel)
           : toVaultPath(scope.localRoot, rel.split('/').filter(Boolean).map(localName).join('/'));
         const localFile = await this.getLocalEntry(localPath);
+        if (!isCfg) this.upsertCloudIndexEntry(scope, rel, file);
         if (localFile) {
           const st = await this.alignExistingPair(localFile, file, scope, signal);
           if (st === 'conflict') stats.conflict++;
@@ -3238,6 +3546,7 @@ class DriveOnClick extends Plugin {
           try {
             const scanOpts = this.scanOptions();
             const cloud = await scanDrive(this.api, scope, signal, () => {}, scanOpts);
+            this.saveCloudIndexFromScan(scope, cloud);
             const local = await scanLocal(this.app.vault, scope.localRoot, this.settings.historyFolder, scanOpts);
             const plan = this.buildBidirectionalPlan(scope, cloud, local);
 
