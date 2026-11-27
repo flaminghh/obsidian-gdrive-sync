@@ -1,6 +1,6 @@
 {
   "name": "drive-on-click",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "Bidirectional and on-demand Google Drive sync across desktop and mobile with incremental Changes API and version backup.",
   "main": "main.js",
   "license": "MIT",

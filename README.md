@@ -7,7 +7,8 @@ Cross-platform (**Windows, macOS, Linux, Android, and iOS/iPadOS**) bidirectiona
 - **Cross-platform OAuth 2.0 (PKCE) sign-in**: Uses the `obsidian://drive-on-click` protocol callback with a transparent, self-hostable static redirect page (`docs/oauth-callback.html`) so desktop, Android, and iPad share the same sign-in flow. Also supports exporting and importing credentials between your own devices.
 - **Fast incremental sync via Google Drive Changes API**: After initial alignment, routine syncs poll only cloud changes (`changes.list`) combined with local `mtime`/`size` fast-path checks—scaling cleanly to vaults with thousands of notes and gigabytes of PDFs and media.
 - **Native status bar menu & sync activity log**: Click the bottom-right status bar icon on desktop to view live sync state, total vault storage usage (notes, PDFs, media), open the persistent **Sync activity** log, toggle auto-sync, or jump straight to plugin settings.
-- **Mobile lightweight mode (on-demand attachments)**: Automatically syncs Markdown/Canvas/Base notes bidirectionally while letting you download large PDFs and images on demand from the Drive sidebar to save mobile storage.
+- **Mobile lightweight mode (on-demand attachments)**: Automatically syncs Markdown/Canvas/Base notes and `.db` study databases (such as LearnKit vaults) bidirectionally while letting you download large PDFs and images on demand from the Drive sidebar to save mobile storage.
+- **Optional plugins & settings sync**: Enable **Sync plugins and settings** in settings to sync Obsidian preferences, themes, CSS snippets, and other community plugins across devices while automatically excluding workspace layouts, caches, and Drive on Click itself.
 - **Data-safety first**:
   - Never auto-deletes local or cloud files.
   - Backs up previous local Markdown notes to `_history/` before applying a newer cloud revision (excluded from upload).

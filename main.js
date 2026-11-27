@@ -33,9 +33,16 @@ const UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3/files';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const FILE_FIELDS = 'id,name,mimeType,parents,size,md5Checksum,version,trashed,resourceKey,webViewLink,capabilities(canEdit,canDownload),shortcutDetails(targetId,targetResourceKey)';
-const LOCAL_EXTENSIONS = /\.(md|canvas|base|txt|json|pdf|svg|apng|png|jpe?g|webp|gif|bmp|avif|ico|mp3|wav|m4a|ogg|flac|mp4|webm|mov)$/i;
+const LOCAL_EXTENSIONS = /\.(md|canvas|base|txt|json|db|pdf|svg|apng|png|jpe?g|webp|gif|bmp|avif|ico|mp3|wav|m4a|ogg|flac|mp4|webm|mov)$/i;
 const NOTE_EXTENSIONS = /\.(md|canvas|base)$/i;
+const LIGHTWEIGHT_EXTENSIONS = /\.(md|canvas|base|db)$/i;
 const PDF_EXTENSION = /\.pdf$/i;
+const CONFIG_EXTENSIONS = /\.(json|js|mjs|cjs|css|wasm|txt|md|svg|png|jpe?g|webp|woff2?|ttf|otf|yaml|yml)$/i;
+const CONFIG_ROOT_EXTENSIONS = /\.json$/i;
+const ALLOWED_CONFIG_DIRS = new Set(['plugins', 'themes', 'snippets', 'icons']);
+const EXCLUDED_CONFIG_ROOT_FILES = /^(?:workspace(?:-[^/]+)?\.json|data\.json)$/i;
+const EXCLUDED_CONFIG_SUBDIRS = /^(?:node_modules|backups?|caches?|logs?|tmp|temp|scheduling|indexeddb)$/i;
+const EXCLUDED_CONFIG_FILES = /\.(?:log|tmp|bak|db|db-wal|db-shm|db-journal|sqlite|node|dll|exe|so|dylib)$/i;
 const CONFLICT_MARKER = /\[Drive (?:Conflict|冲突) [a-f0-9]{8}(?:-\d+)?\]/i;
 const EXPORT_SCHEMA = 'drive-on-click-oauth-v1';
 
@@ -46,6 +53,7 @@ const DEFAULT_SETTINGS = {
   keepHistory: true,
   historyFolder: '_history',
   autoSyncMinutes: 2,
+  syncConfig: false,
 };
 
 const textEncoder = new TextEncoder();
@@ -277,6 +285,18 @@ function guessMimeType(name) {
     case 'json':
     case 'canvas':
     case 'base': return 'application/json';
+    case 'db': return 'application/x-sqlite3';
+    case 'js':
+    case 'mjs':
+    case 'cjs': return 'application/javascript';
+    case 'css': return 'text/css';
+    case 'wasm': return 'application/wasm';
+    case 'yaml':
+    case 'yml': return 'text/yaml';
+    case 'woff': return 'font/woff';
+    case 'woff2': return 'font/woff2';
+    case 'ttf': return 'font/ttf';
+    case 'otf': return 'font/otf';
     case 'pdf': return 'application/pdf';
     case 'png':
     case 'apng': return 'image/png';
@@ -766,8 +786,61 @@ class DriveApi {
 // Path, Storage Telemetry & Filtering Helpers
 // ---------------------------------------------------------------------------
 
+function getConfigDir(vault) {
+  return cleanLocalRoot(vault?.configDir || '');
+}
+
+function isConfigRelPath(relPath, configDir) {
+  return Boolean(configDir && relPath && (relPath === configDir || relPath.startsWith(`${configDir}/`)));
+}
+
+function hasUnsafeConfigSegment(parts) {
+  return parts.some(p => !p || p === '.' || p === '..' || p.startsWith('.') || /[<>:"\\|?*\u0000-\u001f]/.test(p));
+}
+
+function isAllowedConfigFolderRel(relPath, configDir, selfPluginId = VIEW) {
+  if (!isConfigRelPath(relPath, configDir)) return false;
+  if (relPath === configDir) return true;
+  const sub = relPath.slice(configDir.length + 1);
+  const parts = sub.split('/');
+  if (hasUnsafeConfigSegment(parts)) return false;
+  if (!ALLOWED_CONFIG_DIRS.has(parts[0])) return false;
+  if (parts[0] === 'plugins') {
+    if (parts.length >= 2 && selfPluginId && parts[1].toLowerCase() === selfPluginId.toLowerCase()) return false;
+    if (parts.slice(2).some(p => EXCLUDED_CONFIG_SUBDIRS.test(p))) return false;
+  } else if (parts.slice(1).some(p => EXCLUDED_CONFIG_SUBDIRS.test(p))) {
+    return false;
+  }
+  return true;
+}
+
+function isSyncableConfigRelPath(relPath, configDir, selfPluginId = VIEW) {
+  if (!configDir || !relPath || !relPath.startsWith(`${configDir}/`)) return false;
+  const sub = relPath.slice(configDir.length + 1);
+  const parts = sub.split('/');
+  if (hasUnsafeConfigSegment(parts)) return false;
+  const fileName = parts[parts.length - 1];
+  if (CONFLICT_MARKER.test(fileName) || EXCLUDED_CONFIG_FILES.test(fileName)) return false;
+  if (parts.length === 1) {
+    return CONFIG_ROOT_EXTENSIONS.test(fileName) && !EXCLUDED_CONFIG_ROOT_FILES.test(fileName);
+  }
+  const folderRel = `${configDir}/${parts.slice(0, -1).join('/')}`;
+  if (!isAllowedConfigFolderRel(folderRel, configDir, selfPluginId)) return false;
+  if (parts[0] === 'plugins' && parts.length < 3) return false;
+  return CONFIG_EXTENSIONS.test(fileName);
+}
+
 function isSyncableCloud(file) {
   return LOCAL_EXTENSIONS.test(file.name) &&
+    !String(file.mimeType || '').startsWith('application/vnd.google-apps.') &&
+    file.capabilities?.canDownload !== false &&
+    !(Number(file.size) > maxBytes());
+}
+
+function isSyncableCloudConfigFile(file) {
+  return (CONFIG_EXTENSIONS.test(file.name) || CONFIG_ROOT_EXTENSIONS.test(file.name)) &&
+    !EXCLUDED_CONFIG_FILES.test(file.name) &&
+    !CONFLICT_MARKER.test(file.name) &&
     !String(file.mimeType || '').startsWith('application/vnd.google-apps.') &&
     file.capabilities?.canDownload !== false &&
     !(Number(file.size) > maxBytes());
@@ -791,8 +864,14 @@ function isSyncableLocalFile(file, localRoot, historyFolder = '_history') {
   return true;
 }
 
-function isNoteFile(nameOrPath) {
-  return NOTE_EXTENSIONS.test(nameOrPath);
+function isLightweightSyncFile(relPath, configDir = '') {
+  return LIGHTWEIGHT_EXTENSIONS.test(relPath) || isConfigRelPath(relPath, configDir);
+}
+
+function fileExtensionOf(pathOrName) {
+  const base = String(pathOrName || '').split('/').pop() || '';
+  const dot = base.lastIndexOf('.');
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : '';
 }
 
 function computeVaultStorage(vault) {
@@ -882,7 +961,8 @@ async function ensureFolders(vault, folderPath) {
 // Bidirectional Scanner (Cloud + Local)
 // ---------------------------------------------------------------------------
 
-async function scanDrive(api, scope, signal, progress = () => {}) {
+async function scanDrive(api, scope, signal, progress = () => {}, options = {}) {
+  const { syncConfig = false, configDir = '', selfPluginId = VIEW, historyFolder = '_history' } = options;
   const folders = [{ ...scope.folder, rel: '' }];
   const seen = new Set([scope.folder.id]);
   const folderIds = new Map([['', scope.folder.id]]);
@@ -902,14 +982,29 @@ async function scanDrive(api, scope, signal, progress = () => {}) {
         seen.add(file.id);
         if (file.mimeType === FOLDER_MIME) {
           const childRel = folder.rel ? `${folder.rel}/${file.name}` : file.name;
+          if (isHistoryRelPath(childRel, historyFolder)) continue;
+          if (folder.rel === '' && configDir && file.name === configDir) {
+            if (!syncConfig) continue;
+          } else if (isConfigRelPath(childRel, configDir)) {
+            if (!syncConfig || !isAllowedConfigFolderRel(childRel, configDir, selfPluginId)) continue;
+          } else if (file.name.startsWith('.')) {
+            continue;
+          }
           folderIds.set(childRel, file.id);
           folders.push({ ...file, rel: childRel });
-        } else if (!file.shortcutDetails && isSyncableCloud(file)) {
+        } else if (!file.shortcutDetails) {
           const rel = folder.rel ? `${folder.rel}/${file.name}` : file.name;
-          const item = { file, rel, folderRel: folder.rel, parentId: folder.id };
-          files.push(item);
-          if (!byRel.has(rel)) byRel.set(rel, item);
-          bytes += Number(file.size || 0);
+          const ok = isConfigRelPath(rel, configDir)
+            ? (syncConfig && isSyncableConfigRelPath(rel, configDir, selfPluginId) && isSyncableCloudConfigFile(file))
+            : (!isHistoryRelPath(rel, historyFolder) && !rel.split('/').some(p => p.startsWith('.')) && isSyncableCloud(file));
+          if (ok) {
+            const item = { file, rel, folderRel: folder.rel, parentId: folder.id };
+            files.push(item);
+            if (!byRel.has(rel)) byRel.set(rel, item);
+            bytes += Number(file.size || 0);
+          } else {
+            skipped++;
+          }
         } else {
           skipped++;
         }
@@ -921,10 +1016,12 @@ async function scanDrive(api, scope, signal, progress = () => {}) {
   return { api, scope, files, byRel, folderIds, skipped, bytes };
 }
 
-function scanLocal(vault, localRoot, historyFolder = '_history') {
+async function scanLocal(vault, localRoot, historyFolder = '_history', options = {}) {
+  const { syncConfig = false, configDir = '', selfPluginId = VIEW } = options;
   const files = [];
   const byRel = new Map();
   let bytes = 0;
+
   for (const file of vault.getFiles()) {
     if (!isSyncableLocalFile(file, localRoot, historyFolder)) continue;
     const rel = toRelPath(localRoot, file.path);
@@ -934,6 +1031,53 @@ function scanLocal(vault, localRoot, historyFolder = '_history') {
     byRel.set(rel, item);
     bytes += file.stat?.size || 0;
   }
+
+  if (syncConfig && configDir && vault.adapter?.list && vault.adapter?.stat) {
+    const adapter = vault.adapter;
+    const limit = maxBytes();
+    const queue = [configDir];
+    const visited = new Set([configDir]);
+    while (queue.length) {
+      const dir = queue.pop();
+      let listed;
+      try {
+        listed = await adapter.list(dir);
+      } catch {
+        continue;
+      }
+      for (const subDir of listed?.folders || []) {
+        const normSub = normalizePath(subDir);
+        if (visited.has(normSub)) continue;
+        if (!isAllowedConfigFolderRel(normSub, configDir, selfPluginId)) continue;
+        visited.add(normSub);
+        queue.push(normSub);
+      }
+      for (const filePath of listed?.files || []) {
+        const normFile = normalizePath(filePath);
+        if (!isSyncableConfigRelPath(normFile, configDir, selfPluginId)) continue;
+        let st;
+        try {
+          st = await adapter.stat(normFile);
+        } catch {
+          continue;
+        }
+        if (!st || st.type !== 'file' || st.size > limit) continue;
+        const name = normFile.split('/').pop();
+        const entry = {
+          path: normFile,
+          name,
+          extension: fileExtensionOf(name),
+          stat: { size: st.size || 0, mtime: st.mtime || 0 },
+          isConfig: true,
+        };
+        const item = { file: entry, rel: normFile };
+        files.push(item);
+        byRel.set(normFile, item);
+        bytes += st.size || 0;
+      }
+    }
+  }
+
   return { files, byRel, bytes };
 }
 
@@ -1138,10 +1282,10 @@ class LocalRootModal extends Modal {
 
     new Setting(el)
       .setName('Sync mode')
-      .setDesc('"All files" syncs notes, images, and PDFs. "Lightweight" auto-downloads notes only while letting you download PDFs/images on demand; new local files always upload.')
+      .setDesc('"All files" syncs notes, databases, images, and PDFs. "Lightweight" auto-downloads notes and .db study databases only while letting you download PDFs/images on demand; new local files always upload.')
       .addDropdown(dd => {
         dd.addOption('all', 'All files (recommended for desktop)');
-        dd.addOption('notes', 'Lightweight: notes only (recommended for mobile)');
+        dd.addOption('notes', 'Lightweight: notes & .db only (recommended for mobile)');
         dd.setValue(selectedMode);
         dd.onChange(val => { selectedMode = val; });
       });
@@ -1172,11 +1316,12 @@ class BulkModal extends Modal {
     this.setTitle('Full sync & alignment');
     const { signal } = this.controller;
     const localLabel = this.scope.localRoot || 'Entire vault';
-    const modeLabel = this.scope.syncMode === 'notes' ? 'Lightweight (notes auto-download, local files upload)' : 'All files (notes, images, and PDFs)';
+    const modeLabel = this.scope.syncMode === 'notes' ? 'Lightweight (notes & .db auto-download, local files upload)' : 'All files (notes, databases, images, and PDFs)';
+    const cfgLabel = this.plugin.settings.syncConfig ? ' · Plugins & settings sync enabled' : '';
     this.contentEl.createEl('p', { text: `${localLabel} ⇄ ${folderLabel(this.scope.trail)}` });
     this.contentEl.createEl('p', {
       cls: 'drive-status',
-      text: `Mode: ${modeLabel} · Safe mode: no auto-deletes, conflicts keep both copies, overwritten notes backed up to ${this.plugin.settings.historyFolder}/`,
+      text: `Mode: ${modeLabel}${cfgLabel} · Safe mode: no auto-deletes, conflicts keep both copies, overwritten notes backed up to ${this.plugin.settings.historyFolder}/`,
     });
     const status = this.contentEl.createEl('p', { text: 'Scanning cloud and local folders…', attr: { role: 'status' } });
     const buttons = new Setting(this.contentEl);
@@ -1187,11 +1332,12 @@ class BulkModal extends Modal {
     });
 
     try {
+      const scanOpts = this.plugin.scanOptions();
       const cloud = await scanDrive(this.plugin.api, this.scope, signal, found => {
         status.setText(`Scanning Google Drive (${found} syncable files found)…`);
-      });
+      }, scanOpts);
       if (signal.aborted) return;
-      const local = scanLocal(this.app.vault, this.scope.localRoot, this.plugin.settings.historyFolder);
+      const local = await scanLocal(this.app.vault, this.scope.localRoot, this.plugin.settings.historyFolder, scanOpts);
       const plan = this.plugin.buildBidirectionalPlan(this.scope, cloud, local);
 
       status.setText(
@@ -1215,9 +1361,10 @@ class BulkModal extends Modal {
               `${info.updated} updated, ${info.aligned} aligned, ${info.conflicts} conflicts, ${info.failed} failed`
             );
           });
+          const restartHint = result.configUpdated > 0 ? ' Restart Obsidian to apply synced plugin/setting changes.' : '';
           status.setText(
             `Complete: ${result.uploaded} uploaded, ${result.downloaded} downloaded, ${result.updated} updated, ` +
-            `${result.aligned} aligned, ${result.conflicts} conflicts, ${result.failed} failed. ${result.problem}`.trim()
+            `${result.aligned} aligned, ${result.conflicts} conflicts, ${result.failed} failed.${restartHint} ${result.problem}`.trim()
           );
           closeBtn.setButtonText('Close');
         } catch (error) {
@@ -1274,11 +1421,12 @@ class SyncLogModal extends Modal {
     const statusLine = summary.createDiv();
     statusLine.createEl('strong', { text: 'Status: ' });
     const modeDesc = scope ? (scope.syncMode === 'notes' ? 'Lightweight' : 'All files') : '';
+    const cfgDesc = this.plugin.settings.syncConfig ? 'Plugins & settings' : '';
     const autoDesc = this.plugin.settings.autoSyncMinutes > 0
       ? `Auto-sync every ${this.plugin.settings.autoSyncMinutes} min`
       : 'Auto-sync paused';
     const lastDesc = this.plugin.lastSyncedAt ? `Last sync ${formatLogTime(this.plugin.lastSyncedAt)}` : 'Not synced yet';
-    statusLine.appendText([modeDesc, autoDesc, lastDesc].filter(Boolean).join(' · '));
+    statusLine.appendText([modeDesc, cfgDesc, autoDesc, lastDesc].filter(Boolean).join(' · '));
 
     new Setting(el)
       .setName('Actions')
@@ -1452,6 +1600,25 @@ class DriveSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName('Sync plugins and settings')
+      .setDesc('Syncs Obsidian settings, themes, CSS snippets, and other community plugins across devices. Excludes workspace layouts, caches, and Drive on Click itself. Restart Obsidian after syncing to apply changes.')
+      .addToggle(t => t
+        .setValue(Boolean(this.plugin.settings.syncConfig))
+        .onChange(async val => {
+          this.plugin.settings.syncConfig = val;
+          await this.plugin.persistSettings();
+          const activeScope = this.plugin.scope();
+          if (val && activeScope) {
+            activeScope.changesToken = '';
+            this.app.saveLocalStorage(SYNC_FOLDER, activeScope);
+          }
+          this.plugin.refreshViews();
+          new Notice(val
+            ? 'Plugin and settings sync enabled. Run "Sync now" or "Full sync" to align.'
+            : 'Plugin and settings sync disabled.');
+        }));
+
+    new Setting(containerEl)
       .setName('Back up previous notes before overwrite')
       .setDesc('Saves previous local Markdown notes to _history/ before applying a newer cloud revision (never uploaded to Drive).')
       .addToggle(t => t
@@ -1539,11 +1706,11 @@ class DriveView extends ItemView {
       } else {
         const scope = this.plugin.scope();
         const relFolder = scope ? this.relFolderForCurrentView(scope) : null;
-        if (!scope || relFolder === null || !isSyncableCloud(file)) {
+        const relPath = relFolder !== null ? (relFolder ? `${relFolder}/${file.name}` : file.name) : '';
+        if (!scope || relFolder === null || !this.plugin.isSyncableCloudEntry(file, relPath)) {
           api.openWeb(file);
           return;
         }
-        const relPath = relFolder ? `${relFolder}/${file.name}` : file.name;
         const record = await this.plugin.enqueue(() => this.plugin.openOrTrack(file, relPath, scope));
         await this.plugin.openLocal(record.path);
         if (record.conflict) new Notice('Sync conflict detected. Click the Conflict button to review both versions.');
@@ -1585,9 +1752,10 @@ class DriveView extends ItemView {
     if (scope) {
       const localNameText = scope.localRoot || 'Entire vault';
       const syncModeText = scope.syncMode === 'notes' ? 'Lightweight' : 'All files';
+      const cfgTag = this.plugin.settings.syncConfig ? ' · Plugins & settings' : '';
       const incTag = scope.changesToken ? ' · Changes API active' : '';
       meta.createDiv({ text: `Mapping: ${localNameText} ⇄ ${folderLabel(scope.trail)}` });
-      meta.createDiv({ text: `Mode: ${syncModeText} · ${this.plugin.countTracked(scope).toLocaleString()} tracked${incTag}` });
+      meta.createDiv({ text: `Mode: ${syncModeText}${cfgTag} · ${this.plugin.countTracked(scope).toLocaleString()} tracked${incTag}` });
     } else {
       meta.createDiv({ text: 'No sync folder selected. Open a folder below and click "Set as sync folder".' });
     }
@@ -1677,7 +1845,7 @@ class DriveView extends ItemView {
 }
 
 // ---------------------------------------------------------------------------
-// Main Plugin Class: DriveOnClick v3.2.0
+// Main Plugin Class: DriveOnClick v3.3.0
 // ---------------------------------------------------------------------------
 
 class DriveOnClick extends Plugin {
@@ -1900,7 +2068,11 @@ class DriveOnClick extends Plugin {
 
   getConflicts(scope) {
     return this.tracked.filter(
-      e => e.account === this.account && e.scopeId === scope.folder.id && !e.detached && e.conflict
+      e => e.account === this.account &&
+        e.scopeId === scope.folder.id &&
+        !e.detached &&
+        e.conflict &&
+        (this.settings.syncConfig || !this.isConfigPath(e.path))
     );
   }
 
@@ -2261,7 +2433,120 @@ class DriveOnClick extends Plugin {
     this.updateStatusBar();
   }
 
+  selfPluginId() {
+    return this.manifest?.id || VIEW;
+  }
+
+  configDir() {
+    return getConfigDir(this.app.vault);
+  }
+
+  isConfigPath(vaultPath) {
+    return isConfigRelPath(vaultPath, this.configDir());
+  }
+
+  scanOptions() {
+    return {
+      syncConfig: Boolean(this.settings.syncConfig),
+      configDir: this.configDir(),
+      selfPluginId: this.selfPluginId(),
+      historyFolder: this.settings.historyFolder,
+    };
+  }
+
+  isSyncableCloudEntry(file, relPath) {
+    const cfgDir = this.configDir();
+    if (isConfigRelPath(relPath, cfgDir)) {
+      return Boolean(this.settings.syncConfig) &&
+        isSyncableConfigRelPath(relPath, cfgDir, this.selfPluginId()) &&
+        isSyncableCloudConfigFile(file);
+    }
+    if (isHistoryRelPath(relPath, this.settings.historyFolder)) return false;
+    if (relPath.split('/').some(p => p.startsWith('.'))) return false;
+    return isSyncableCloud(file);
+  }
+
+  async getLocalEntry(vaultPath) {
+    if (!vaultPath) return null;
+    if (this.isConfigPath(vaultPath)) {
+      const adapter = this.app.vault.adapter;
+      if (!adapter?.exists || !adapter?.stat) return null;
+      if (!await adapter.exists(vaultPath)) return null;
+      const st = await adapter.stat(vaultPath);
+      if (!st || st.type !== 'file') return null;
+      const name = vaultPath.split('/').pop();
+      return {
+        path: vaultPath,
+        name,
+        extension: fileExtensionOf(name),
+        stat: { size: st.size || 0, mtime: st.mtime || 0 },
+        isConfig: true,
+      };
+    }
+    const file = this.app.vault.getAbstractFileByPath(vaultPath);
+    return file instanceof TFile ? file : null;
+  }
+
+  async localPathExists(vaultPath) {
+    if (!vaultPath) return false;
+    if (this.isConfigPath(vaultPath)) {
+      const adapter = this.app.vault.adapter;
+      if (!adapter?.exists) return false;
+      return Boolean(await adapter.exists(vaultPath));
+    }
+    return Boolean(this.app.vault.getAbstractFileByPath(vaultPath));
+  }
+
+  async readLocalBytes(local) {
+    if (local?.isConfig) {
+      return new Uint8Array(await this.app.vault.adapter.readBinary(local.path));
+    }
+    return new Uint8Array(await this.app.vault.readBinary(local));
+  }
+
+  async ensureLocalFolders(folderPath, isCfg) {
+    const clean = cleanLocalRoot(folderPath);
+    if (!clean) return;
+    if (!isCfg) {
+      await ensureFolders(this.app.vault, clean);
+      return;
+    }
+    const adapter = this.app.vault.adapter;
+    if (!adapter?.exists || !adapter?.mkdir) return;
+    let parent = '';
+    for (const seg of clean.split('/')) {
+      parent = parent ? `${parent}/${seg}` : seg;
+      if (!await adapter.exists(parent)) {
+        await adapter.mkdir(parent);
+      }
+    }
+  }
+
+  async createLocalFile(vaultPath, bytes, isCfg) {
+    const parentFolder = vaultPath.includes('/') ? vaultPath.slice(0, vaultPath.lastIndexOf('/')) : '';
+    await this.ensureLocalFolders(parentFolder, isCfg);
+    if (isCfg) {
+      await this.app.vault.adapter.writeBinary(vaultPath, toArrayBuffer(bytes));
+      return (await this.getLocalEntry(vaultPath)) || {
+        path: vaultPath,
+        name: vaultPath.split('/').pop(),
+        extension: fileExtensionOf(vaultPath),
+        stat: { size: toUint8(bytes).byteLength, mtime: Date.now() },
+        isConfig: true,
+      };
+    }
+    return this.app.vault.createBinary(vaultPath, toArrayBuffer(bytes));
+  }
+
   async openLocal(vaultPath) {
+    if (this.isConfigPath(vaultPath)) {
+      new Notice(`Config file stored at ${vaultPath}. Restart Obsidian to apply changes.`);
+      return;
+    }
+    if (/\.db$/i.test(vaultPath)) {
+      new Notice(`Database file synced at ${vaultPath}.`);
+      return;
+    }
     const file = this.app.vault.getAbstractFileByPath(vaultPath);
     if (file instanceof TFile) await this.app.workspace.getLeaf('tab').openFile(file);
   }
@@ -2313,7 +2598,7 @@ class DriveOnClick extends Plugin {
     if (localFile.stat?.size > maxBytes()) {
       throw new DriveError(`Local file exceeds ${maxBytesLabel()}: ${localFile.path}`);
     }
-    const bytes = new Uint8Array(await this.app.vault.readBinary(localFile));
+    const bytes = await this.readLocalBytes(localFile);
     if (bytes.byteLength > maxBytes()) {
       throw new DriveError(`Local file exceeds ${maxBytesLabel()}: ${localFile.path}`);
     }
@@ -2349,7 +2634,7 @@ class DriveOnClick extends Plugin {
     if (existingById && !existingById.detached && existingById.path === localFile.path && existingById.scopeId === scope.folder.id) {
       return this.syncOne(existingById, scope, cloudFile, signal);
     }
-    const localBytes = new Uint8Array(await this.app.vault.readBinary(localFile));
+    const localBytes = await this.readLocalBytes(localFile);
     const localHash = sum(localBytes);
     let remoteHash = cloudFile.md5Checksum || '';
     let remoteBytes = null;
@@ -2382,18 +2667,17 @@ class DriveOnClick extends Plugin {
 
   async openOrTrack(requested, relPath, scope, signal) {
     this.requireScope(scope);
-    const vault = this.app.vault;
     const existing = this.record(requested.id);
     let local;
     if (existing && !existing.detached) {
-      const candidate = vault.getAbstractFileByPath(existing.path);
-      if (candidate instanceof TFile && await this.confirmDownload(existing, candidate)) {
+      const candidate = await this.getLocalEntry(existing.path);
+      if (candidate && await this.confirmDownload(existing, candidate)) {
         if (existing.scopeId === scope.folder.id) return existing;
         local = candidate;
       }
     }
     const file = requested.md5Checksum || requested.version ? requested : (await this.api.info(requested, signal)).file;
-    if (file.trashed || !isSyncableCloud(file)) {
+    if (file.trashed || !this.isSyncableCloudEntry(file, relPath)) {
       throw new DriveError('This file cannot be synced into Obsidian. Open it in Google Drive web instead.');
     }
     if (local) {
@@ -2404,19 +2688,22 @@ class DriveOnClick extends Plugin {
     const bytes = await this.api.download(file, signal);
     this.requireScope(scope);
 
-    const safeSegments = relPath.split('/').filter(Boolean).map(localName);
-    const targetRel = safeSegments.join('/');
-    const basePath = toVaultPath(scope.localRoot, targetRel);
-    const parentFolder = basePath.includes('/') ? basePath.slice(0, basePath.lastIndexOf('/')) : '';
-    await ensureFolders(vault, parentFolder);
+    const isCfg = isConfigRelPath(relPath, this.configDir());
+    let basePath;
+    if (isCfg) {
+      basePath = normalizePath(relPath);
+    } else {
+      const safeSegments = relPath.split('/').filter(Boolean).map(localName);
+      basePath = toVaultPath(scope.localRoot, safeSegments.join('/'));
+    }
     this.requireScope(scope);
 
     let destPath = basePath;
-    const taken = candidate => vault.getAbstractFileByPath(candidate) ||
+    const isTaken = async candidate => (await this.localPathExists(candidate)) ||
       this.tracked.some(entry => entry !== existing && !entry.detached && entry.path === candidate);
-    if (taken(destPath)) {
+    if (await isTaken(destPath)) {
       const suffix = (await sha256Hex(`${this.account}/${file.id}`)).slice(0, 10);
-      for (let i = 0; taken(destPath); i++) {
+      for (let i = 0; await isTaken(destPath); i++) {
         destPath = insertSuffix(basePath, `[${suffix}${i ? `-${i}` : ''}]`);
       }
     }
@@ -2438,7 +2725,7 @@ class DriveOnClick extends Plugin {
     });
     if (!existing) this.tracked.push(record);
     this.saveTracked();
-    const createdFile = await vault.createBinary(destPath, toArrayBuffer(bytes));
+    const createdFile = await this.createLocalFile(destPath, bytes, isCfg);
     record.pending = false;
     record.localMtime = createdFile.stat?.mtime || 0;
     record.localSize = createdFile.stat?.size ?? bytes.byteLength;
@@ -2449,7 +2736,7 @@ class DriveOnClick extends Plugin {
 
   async confirmDownload(record, file) {
     if (!record.pending) return true;
-    const bytes = new Uint8Array(await this.app.vault.readBinary(file));
+    const bytes = await this.readLocalBytes(file);
     if (sum(bytes) !== record.localHash) return false;
     record.pending = false;
     record.localMtime = file.stat?.mtime || 0;
@@ -2461,18 +2748,18 @@ class DriveOnClick extends Plugin {
   async preserveConflict(record, file, bytes) {
     const u8 = toUint8(bytes);
     const remote = signature(file);
-    if (record.conflict?.revision === remote && this.app.vault.getAbstractFileByPath(record.conflict.path)) return;
+    if (record.conflict?.revision === remote && await this.localPathExists(record.conflict.path)) return;
     const checksum = sum(u8);
     const label = checksum.slice(0, 8);
+    const isCfg = this.isConfigPath(record.path);
     let conflictPath = insertSuffix(record.path, `[Drive Conflict ${label}]`);
-    const vault = this.app.vault;
-    for (let i = 2; vault.getAbstractFileByPath(conflictPath); i++) {
-      const copy = vault.getAbstractFileByPath(conflictPath);
-      if (copy instanceof TFile && sum(new Uint8Array(await vault.readBinary(copy))) === checksum) break;
+    for (let i = 2; await this.localPathExists(conflictPath); i++) {
+      const copy = await this.getLocalEntry(conflictPath);
+      if (copy && sum(await this.readLocalBytes(copy)) === checksum) break;
       conflictPath = insertSuffix(record.path, `[Drive Conflict ${label}-${i}]`);
     }
-    if (!vault.getAbstractFileByPath(conflictPath)) {
-      await vault.createBinary(conflictPath, toArrayBuffer(u8));
+    if (!await this.localPathExists(conflictPath)) {
+      await this.createLocalFile(conflictPath, u8, isCfg);
     }
     record.conflict = { path: conflictPath, revision: remote };
     this.saveTracked();
@@ -2483,8 +2770,13 @@ class DriveOnClick extends Plugin {
     const vault = this.app.vault;
     const u8 = toUint8(bytes);
     this.controller.signal.throwIfAborted();
+    if (local.isConfig) {
+      if (sum(await this.readLocalBytes(local)) !== beforeHash) return false;
+      await vault.adapter.writeBinary(local.path, toArrayBuffer(u8));
+      return true;
+    }
     if (local.extension !== 'md') {
-      if (sum(new Uint8Array(await vault.readBinary(local))) !== beforeHash) return false;
+      if (sum(await this.readLocalBytes(local)) !== beforeHash) return false;
       await vault.modifyBinary(local, toArrayBuffer(u8));
       return true;
     }
@@ -2526,7 +2818,7 @@ class DriveOnClick extends Plugin {
     const myHash = sum(u8);
     if (latest.file.md5Checksum === myHash) return latest.file;
     if (signature(latest.file) !== beforeRevision || record.detached || local.path !== record.path ||
-        sum(new Uint8Array(await this.app.vault.readBinary(local))) !== myHash) {
+        sum(await this.readLocalBytes(local)) !== myHash) {
       throw new DriveError('File changed during sync. Please sync again.', 412);
     }
     this.requireScope(scope);
@@ -2535,9 +2827,9 @@ class DriveOnClick extends Plugin {
 
   async syncOne(record, scope, prefetchedCloud = null, signal = null) {
     this.requireScope(scope);
-    const vault = this.app.vault;
-    const local = vault.getAbstractFileByPath(record.path);
-    if (record.detached || !(local instanceof TFile) || !await this.confirmDownload(record, local)) return 'missing';
+    if (!this.settings.syncConfig && this.isConfigPath(record.path)) return 'clean';
+    const local = await this.getLocalEntry(record.path);
+    if (record.detached || !local || !await this.confirmDownload(record, local)) return 'missing';
 
     const statUnchanged = Boolean(
       record.localMtime &&
@@ -2566,7 +2858,7 @@ class DriveOnClick extends Plugin {
 
     const limit = maxBytes();
     if (local.stat?.size > limit) throw new DriveError(`Local file exceeds ${maxBytesLabel()}.`);
-    const bytes = new Uint8Array(await vault.readBinary(local));
+    const bytes = await this.readLocalBytes(local);
     if (bytes.byteLength > limit) throw new DriveError(`Local file exceeds ${maxBytesLabel()}.`);
     const localHash = sum(bytes);
 
@@ -2584,7 +2876,7 @@ class DriveOnClick extends Plugin {
     }
 
     if (cloudChanged || record.conflict) {
-      if (record.conflict?.revision === driveRevision && vault.getAbstractFileByPath(record.conflict.path)) {
+      if (record.conflict?.revision === driveRevision && await this.localPathExists(record.conflict.path)) {
         return 'conflict';
       }
       const remote = await this.api.download(file, signal);
@@ -2599,16 +2891,16 @@ class DriveOnClick extends Plugin {
         await this.preserveConflict(record, file, remote);
         return 'conflict';
       }
-      const refreshedLocal = vault.getAbstractFileByPath(record.path);
-      this.accept(record, file, remoteHash, refreshedLocal instanceof TFile ? refreshedLocal : local);
+      const refreshedLocal = await this.getLocalEntry(record.path);
+      this.accept(record, file, remoteHash, refreshedLocal || local);
       this.addSyncLog('update', `Pulled cloud update: ${record.path}`);
-      return 'updated';
+      return 'pulled';
     }
 
     const updated = await this.push(record, driveRevision, local, bytes, scope, signal);
     this.accept(record, updated, localHash, local);
     this.addSyncLog('upload', `Pushed local update: ${record.path}`);
-    return 'updated';
+    return 'pushed';
   }
 
   async resolveConflict(record) {
@@ -2616,9 +2908,9 @@ class DriveOnClick extends Plugin {
     if (!record.conflict || this.record(record.id) !== record || !scope || record.scopeId !== scope.folder.id) {
       throw new DriveError('This file is not in the current sync folder.');
     }
-    const local = this.app.vault.getAbstractFileByPath(record.path);
-    if (!(local instanceof TFile) || record.detached) throw new DriveError('Local file not found.');
-    const bytes = new Uint8Array(await this.app.vault.readBinary(local));
+    const local = await this.getLocalEntry(record.path);
+    if (!local || record.detached) throw new DriveError('Local file not found.');
+    const bytes = await this.readLocalBytes(local);
     if (bytes.byteLength > maxBytes()) throw new DriveError(`Local file exceeds ${maxBytesLabel()}.`);
     const updated = await this.push(record, record.conflict.revision, local, bytes, scope);
     this.accept(record, updated, sum(bytes), local);
@@ -2645,11 +2937,12 @@ class DriveOnClick extends Plugin {
       }
     }
 
+    const cfgDir = this.configDir();
     for (const cld of cloud.files) {
       if (local.byRel.has(cld.rel)) continue;
       const existing = this.record(cld.file.id);
       if (existing && existing.detached && existing.scopeId === scope.folder.id) continue;
-      if (notesOnly && !isNoteFile(cld.file.name)) {
+      if (notesOnly && !isLightweightSyncFile(cld.rel, cfgDir)) {
         skippedNotesMode++;
         continue;
       }
@@ -2690,8 +2983,10 @@ class DriveOnClick extends Plugin {
         aligned: 0,
         conflicts: 0,
         failed: 0,
+        configUpdated: 0,
         problem: '',
       };
+      const cfgDir = this.configDir();
 
       this.updateStatusBar('syncing', `Syncing 0/${plan.total}`);
       const checkpoint = () => {
@@ -2707,8 +3002,10 @@ class DriveOnClick extends Plugin {
           try {
             const state = await this.alignExistingPair(item.local, item.cloud, scope, signal);
             if (state === 'conflict') res.conflicts++;
-            else if (state === 'updated') res.updated++;
-            else if (state === 'clean' || state === 'aligned') res.aligned++;
+            else if (state === 'pulled' || state === 'pushed' || state === 'updated') {
+              res.updated++;
+              if (state === 'pulled' && isConfigRelPath(item.rel, cfgDir)) res.configUpdated++;
+            } else if (state === 'clean' || state === 'aligned') res.aligned++;
             else res.failed++;
           } catch (error) {
             res.failed++;
@@ -2740,6 +3037,7 @@ class DriveOnClick extends Plugin {
           try {
             await this.openOrTrack(cld.file, cld.rel, scope, signal);
             res.downloaded++;
+            if (isConfigRelPath(cld.rel, cfgDir)) res.configUpdated++;
           } catch (error) {
             res.failed++;
             res.problem ||= error.message;
@@ -2777,6 +3075,7 @@ class DriveOnClick extends Plugin {
 
   async syncIncrementalViaChanges(scope, signal, stats) {
     let problem = '';
+    const cfgDir = this.configDir();
     const { changes, newStartPageToken } = await this.api.listChanges(scope.changesToken, signal);
     const folderMetaCache = new Map();
     const handledCloudIds = new Set();
@@ -2785,16 +3084,22 @@ class DriveOnClick extends Plugin {
       if (signal.aborted || this.scope() !== scope) return problem;
       const file = ch.file;
       if (ch.removed || !file || file.trashed) continue;
-      if (file.mimeType === FOLDER_MIME || file.shortcutDetails || !isSyncableCloud(file)) continue;
+      if (file.mimeType === FOLDER_MIME || file.shortcutDetails) continue;
+      const maybeNormal = isSyncableCloud(file);
+      const maybeConfig = Boolean(this.settings.syncConfig) && isSyncableCloudConfigFile(file);
+      if (!maybeNormal && !maybeConfig) continue;
       handledCloudIds.add(file.id);
 
       const tracked = this.record(file.id);
       if (tracked && !tracked.detached && tracked.scopeId === scope.folder.id) {
+        if (!this.settings.syncConfig && this.isConfigPath(tracked.path)) continue;
         try {
           const st = await this.syncOne(tracked, scope, file, signal);
           if (st === 'conflict') stats.conflict++;
-          else if (st === 'updated') stats.updated++;
-          else stats.clean++;
+          else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
+            stats.updated++;
+            if (st === 'pulled' && this.isConfigPath(tracked.path)) stats.configUpdated++;
+          } else stats.clean++;
         } catch (error) {
           stats.failed++;
           problem ||= error.message;
@@ -2805,19 +3110,25 @@ class DriveOnClick extends Plugin {
 
       try {
         const rel = await this.api.getRelPathInScope(file, scope.folder, folderMetaCache, signal);
-        if (!rel) continue;
+        if (!rel || !this.isSyncableCloudEntry(file, rel)) continue;
         if (tracked && tracked.detached && tracked.scopeId === scope.folder.id) continue;
-        const localPath = toVaultPath(scope.localRoot, rel.split('/').filter(Boolean).map(localName).join('/'));
-        const localFile = this.app.vault.getAbstractFileByPath(localPath);
-        if (localFile instanceof TFile) {
+        const isCfg = isConfigRelPath(rel, cfgDir);
+        const localPath = isCfg
+          ? normalizePath(rel)
+          : toVaultPath(scope.localRoot, rel.split('/').filter(Boolean).map(localName).join('/'));
+        const localFile = await this.getLocalEntry(localPath);
+        if (localFile) {
           const st = await this.alignExistingPair(localFile, file, scope, signal);
           if (st === 'conflict') stats.conflict++;
-          else if (st === 'updated') stats.updated++;
-          else stats.clean++;
+          else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
+            stats.updated++;
+            if (st === 'pulled' && isCfg) stats.configUpdated++;
+          } else stats.clean++;
         } else {
-          if (scope.syncMode === 'notes' && !isNoteFile(file.name)) continue;
+          if (scope.syncMode === 'notes' && !isLightweightSyncFile(rel, cfgDir)) continue;
           await this.openOrTrack(file, rel, scope, signal);
           stats.downloaded++;
+          if (isCfg) stats.configUpdated++;
         }
       } catch (error) {
         stats.failed++;
@@ -2832,7 +3143,7 @@ class DriveOnClick extends Plugin {
         trackedByPath.set(e.path, e);
       }
     }
-    const localScan = scanLocal(this.app.vault, scope.localRoot, this.settings.historyFolder);
+    const localScan = await scanLocal(this.app.vault, scope.localRoot, this.settings.historyFolder, this.scanOptions());
     const folderIdsCache = new Map([['', scope.folder.id]]);
 
     for (const loc of localScan.files) {
@@ -2848,8 +3159,10 @@ class DriveOnClick extends Plugin {
         try {
           const st = await this.syncOne(rec, scope, null, signal);
           if (st === 'conflict') stats.conflict++;
-          else if (st === 'updated') stats.updated++;
-          else stats.clean++;
+          else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
+            stats.updated++;
+            if (st === 'pulled' && this.isConfigPath(rec.path)) stats.configUpdated++;
+          } else stats.clean++;
         } catch (error) {
           stats.failed++;
           problem ||= error.message;
@@ -2900,7 +3213,8 @@ class DriveOnClick extends Plugin {
 
     this.syncPending = this.enqueue(async () => {
       const signal = this.controller.signal;
-      const stats = { clean: 0, uploaded: 0, downloaded: 0, updated: 0, conflict: 0, failed: 0 };
+      const cfgDir = this.configDir();
+      const stats = { clean: 0, uploaded: 0, downloaded: 0, updated: 0, conflict: 0, failed: 0, configUpdated: 0 };
       let problem = '';
       this.updateStatusBar('syncing', 'Syncing…');
 
@@ -2922,8 +3236,9 @@ class DriveOnClick extends Plugin {
         const shouldFullScan = manual || (scope.followNew && Date.now() - (scope.scannedAt || 0) >= FOLDER_CHECK_MS);
         if (shouldFullScan) {
           try {
-            const cloud = await scanDrive(this.api, scope, signal);
-            const local = scanLocal(this.app.vault, scope.localRoot, this.settings.historyFolder);
+            const scanOpts = this.scanOptions();
+            const cloud = await scanDrive(this.api, scope, signal, () => {}, scanOpts);
+            const local = await scanLocal(this.app.vault, scope.localRoot, this.settings.historyFolder, scanOpts);
             const plan = this.buildBidirectionalPlan(scope, cloud, local);
 
             for (const item of plan.both) {
@@ -2931,8 +3246,10 @@ class DriveOnClick extends Plugin {
               try {
                 const st = await this.alignExistingPair(item.local, item.cloud, scope, signal);
                 if (st === 'conflict') stats.conflict++;
-                else if (st === 'updated') stats.updated++;
-                else stats.clean++;
+                else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
+                  stats.updated++;
+                  if (st === 'pulled' && isConfigRelPath(item.rel, cfgDir)) stats.configUpdated++;
+                } else stats.clean++;
               } catch (error) {
                 stats.failed++;
                 problem ||= error.message;
@@ -2955,6 +3272,7 @@ class DriveOnClick extends Plugin {
               try {
                 await this.openOrTrack(cld.file, cld.rel, scope, signal);
                 stats.downloaded++;
+                if (isConfigRelPath(cld.rel, cfgDir)) stats.configUpdated++;
               } catch (error) {
                 stats.failed++;
                 problem ||= error.message;
@@ -2975,8 +3293,9 @@ class DriveOnClick extends Plugin {
           const known = this.tracked.filter(e => e.account === this.account && e.scopeId === scope.folder.id && !e.detached);
           for (const record of known) {
             if (signal.aborted || this.scope() !== scope) return;
-            const local = this.app.vault.getAbstractFileByPath(record.path);
-            if (!(local instanceof TFile)) continue;
+            if (!this.settings.syncConfig && this.isConfigPath(record.path)) continue;
+            const local = await this.getLocalEntry(record.path);
+            if (!local) continue;
             const statUnchanged = record.localMtime && local.stat?.mtime === record.localMtime && local.stat?.size === record.localSize;
             if (statUnchanged && !record.conflict) {
               stats.clean++;
@@ -2985,8 +3304,10 @@ class DriveOnClick extends Plugin {
             try {
               const st = await this.syncOne(record, scope, null, signal);
               if (st === 'conflict') stats.conflict++;
-              else if (st === 'updated') stats.updated++;
-              else stats.clean++;
+              else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
+                stats.updated++;
+                if (st === 'pulled' && this.isConfigPath(record.path)) stats.configUpdated++;
+              } else stats.clean++;
             } catch (error) {
               stats.failed++;
               problem ||= error.message;
@@ -3021,7 +3342,12 @@ class DriveOnClick extends Plugin {
       }
       this.syncDetail = '';
       this.refreshViews();
-      if (manual) new Notice(`Drive on Click · ${this.syncStatus}`);
+      if (stats.configUpdated > 0) {
+        this.addSyncLog('info', `Synced ${stats.configUpdated} plugin/setting file(s). Restart Obsidian to apply changes.`);
+        new Notice(`Synced ${stats.configUpdated} plugin/setting file(s). Restart Obsidian to apply changes.`);
+      } else if (manual) {
+        new Notice(`Drive on Click · ${this.syncStatus}`);
+      }
     }).catch(error => {
       this.syncStatus = error.message || 'Sync failed.';
       this.syncState = 'error';
