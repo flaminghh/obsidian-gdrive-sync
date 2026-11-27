@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy · Obsidian Google Drive Sync</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 720px; margin: 48px auto; padding: 0 20px; line-height: 1.7; color: #1f2328; }
+    h1, h2 { margin-top: 24px; }
+  </style>
+</head>
+<body>
+  <h1>Privacy Policy</h1>
+  <p>Last updated: 2026-11-27</p>
+
+  <h2>1. Overview</h2>
+  <p>Obsidian Google Drive Sync (<code>drive-on-click</code>) is a personal, client-side Obsidian plugin that synchronizes files directly between your local Obsidian vault and your own Google Drive account.</p>
+
+  <h2>2. Data Collection and Storage</h2>
+  <ul>
+    <li><strong>No external servers:</strong> All note and file transfers occur directly between your device and Google's official APIs (<code>googleapis.com</code>).</li>
+    <li><strong>OAuth callback page:</strong> The static page hosted at <code>oauth-callback.html</code> runs entirely in your browser to redirect the authorization code back to the local Obsidian app (<code>obsidian://drive-on-click</code>). It does not log, store, or transmit any tokens or user data.</li>
+    <li><strong>Local credentials:</strong> Your OAuth credentials and refresh tokens are stored exclusively on your own devices inside Obsidian's local secret/plugin storage.</li>
+  </ul>
+
+  <h2>3. Google User Data Usage</h2>
+  <p>Google Drive access is used solely to list, download, upload, and synchronize files in the folder you explicitly select inside Obsidian. No data is shared with third parties, sold, or used for advertising.</p>
+
+  <h2>4. Revoking Access</h2>
+  <p>You can disconnect inside the plugin at any time or revoke access directly in your Google Account permissions settings.</p>
+</body>
+</html>
