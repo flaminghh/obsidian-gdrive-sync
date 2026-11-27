@@ -1532,10 +1532,14 @@ class DriveOnClick extends Plugin {
     this.controller = new AbortController();
     this.queue = Promise.resolve();
     this.syncStatus = '';
+    this.syncState = 'idle';
+    this.syncDetail = '';
+    this.lastSyncedAt = 0;
     this.syncPending = null;
     this.pendingOAuth = null;
     this.autoSyncTimerId = null;
     this.accountEmail = '';
+    this.statusBarEl = null;
 
     const rawData = (await this.loadData()) || {};
     this.data = rawData;
@@ -1571,6 +1575,19 @@ class DriveOnClick extends Plugin {
     this.addSettingTab(new DriveSettingTab(this.app, this));
     this.registerView(VIEW, leaf => new DriveView(leaf, this));
     this.addRibbonIcon('hard-drive', '打开 Google Drive 同步', () => void this.show());
+    if (!Platform.isMobile && typeof this.addStatusBarItem === 'function') {
+      this.statusBarEl = this.addStatusBarItem();
+      this.statusBarEl.addClass('drive-statusbar');
+      this.statusBarEl.addEventListener('click', () => {
+        const sc = this.scope();
+        if (!this.api || !sc || this.getConflicts(sc).length) {
+          void this.show();
+        } else {
+          void this.sync(true);
+        }
+      });
+      this.updateStatusBar();
+    }
     this.addCommand({ id: 'open', name: '打开 Google Drive 面板', callback: () => void this.show() });
     this.addCommand({ id: 'connect', name: '一键登录 / 导入 Google Drive 凭证', callback: () => this.connectDialog() });
     this.addCommand({ id: 'export-creds', name: '导出跨设备同步凭证', callback: () => this.exportCredentialsDialog() });
@@ -1867,6 +1884,8 @@ class DriveOnClick extends Plugin {
       this.account = '';
       this.accountEmail = '';
       this.syncStatus = '';
+      this.syncState = 'idle';
+      this.syncDetail = '';
     });
     this.refreshViews();
     new Notice('已断开 Google Drive 连接。');
@@ -2341,8 +2360,10 @@ class DriveOnClick extends Plugin {
         problem: '',
       };
 
+      this.updateStatusBar('syncing', `同步中 0/${plan.total}`);
       const checkpoint = () => {
         if (res.done % 10 === 0) this.saveTracked();
+        this.updateStatusBar('syncing', `同步中 ${res.done}/${plan.total}`);
         progress({ ...res });
       };
 
@@ -2406,7 +2427,12 @@ class DriveOnClick extends Plugin {
           catch { scope.changesToken = startToken; }
         }
         this.app.saveLocalStorage(SYNC_FOLDER, scope);
+        this.lastSyncedAt = Date.now();
+        this.syncState = res.failed ? 'error' : (res.conflicts ? 'conflict' : 'synced');
+        this.syncDetail = '';
         this.refreshViews();
+      } else {
+        this.updateStatusBar('idle', '');
       }
       return res;
     });
@@ -2518,7 +2544,67 @@ class DriveOnClick extends Plugin {
     return problem;
   }
 
+  updateStatusBar(overrideState, overrideText) {
+    if (overrideState) this.syncState = overrideState;
+    if (typeof overrideText === 'string') this.syncDetail = overrideText;
+    if (!this.statusBarEl) return;
+
+    const el = this.statusBarEl;
+    el.empty();
+    el.removeClass('is-syncing', 'is-synced', 'is-conflict', 'is-error');
+
+    const scope = this.scope();
+    const conflicts = scope ? this.getConflicts(scope).length : 0;
+    const pad = n => String(n).padStart(2, '0');
+    const timeStr = this.lastSyncedAt
+      ? `${pad(new Date(this.lastSyncedAt).getHours())}:${pad(new Date(this.lastSyncedAt).getMinutes())}`
+      : '';
+
+    let icon = 'cloud';
+    let label = 'Drive';
+    let tooltip = 'Drive on Click';
+
+    if (!this.api) {
+      icon = 'cloud-off';
+      label = 'Drive 未连接';
+      tooltip = 'Drive on Click：未连接，点击打开面板登录';
+    } else if (!scope) {
+      icon = 'folder-sync';
+      label = 'Drive 未选目录';
+      tooltip = 'Drive on Click：尚未绑定同步目录，点击打开面板设置';
+    } else if (this.syncState === 'syncing') {
+      icon = 'refresh-cw';
+      label = this.syncDetail || '同步中…';
+      tooltip = `Drive on Click：${label}`;
+      el.addClass('is-syncing');
+    } else if (conflicts > 0) {
+      icon = 'alert-triangle';
+      label = `冲突 (${conflicts})`;
+      tooltip = `Drive on Click：有 ${conflicts} 个冲突待处理（已保留双版本），点击打开面板`;
+      el.addClass('is-conflict');
+    } else if (this.syncState === 'error') {
+      icon = 'alert-circle';
+      label = '同步失败';
+      tooltip = `Drive on Click：${this.syncStatus || '同步失败'} · 点击重试`;
+      el.addClass('is-error');
+    } else if (this.syncState === 'synced') {
+      icon = 'check-circle';
+      label = timeStr ? `已同步 ${timeStr}` : '已同步';
+      tooltip = `Drive on Click：${this.syncStatus || '已完成同步'}${timeStr ? ` (${timeStr})` : ''} · 点击立即同步`;
+      el.addClass('is-synced');
+    } else {
+      icon = 'cloud';
+      label = 'Drive 就绪';
+      tooltip = 'Drive on Click：已连接，点击立即同步';
+    }
+
+    setIcon(el.createSpan(), icon);
+    el.createSpan({ text: label });
+    el.setAttribute('aria-label', tooltip);
+  }
+
   refreshViews() {
+    this.updateStatusBar();
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW)) leaf.view.render();
   }
 
@@ -2538,6 +2624,7 @@ class DriveOnClick extends Plugin {
       const signal = this.controller.signal;
       const stats = { clean: 0, uploaded: 0, downloaded: 0, updated: 0, conflict: 0, failed: 0 };
       let problem = '';
+      this.updateStatusBar('syncing', '同步中…');
 
       if (scope.changesToken && typeof this.api.listChanges === 'function') {
         try {
@@ -2639,9 +2726,20 @@ class DriveOnClick extends Plugin {
       if (stats.conflict) parts.push(`${stats.conflict} 项冲突`);
       if (stats.failed) parts.push(`失败 ${stats.failed} 项：${problem}`);
       this.syncStatus = parts.join(' · ');
+      if (stats.failed) {
+        this.syncState = 'error';
+      } else {
+        this.lastSyncedAt = Date.now();
+        this.syncState = stats.conflict ? 'conflict' : 'synced';
+      }
+      this.syncDetail = '';
       this.refreshViews();
       if (manual) new Notice(`Google Drive · ${this.syncStatus}`);
     }).catch(error => {
+      this.syncStatus = error.message || '同步失败';
+      this.syncState = 'error';
+      this.syncDetail = '';
+      this.updateStatusBar();
       if (manual && !this.controller.signal.aborted) new Notice(error.message);
     }).finally(() => {
       this.syncPending = null;

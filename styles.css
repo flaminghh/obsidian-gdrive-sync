@@ -119,3 +119,36 @@
 .is-mobile .drive-on-click .drive-conflict-btn {
   min-height: 44px;
 }
+
+.drive-statusbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.drive-statusbar .svg-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.drive-statusbar.is-syncing .svg-icon {
+  animation: drive-on-click-spin 1.2s linear infinite;
+}
+
+.drive-statusbar.is-synced {
+  color: var(--text-success, var(--color-green));
+}
+
+.drive-statusbar.is-conflict {
+  color: var(--text-warning, var(--color-orange));
+}
+
+.drive-statusbar.is-error {
+  color: var(--text-error, var(--color-red));
+}
+
+@keyframes drive-on-click-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
