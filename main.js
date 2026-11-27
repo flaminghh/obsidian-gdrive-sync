@@ -1,5 +1,6 @@
 const {
   ItemView,
+  Menu,
   Modal,
   Notice,
   Platform,
@@ -19,6 +20,8 @@ const SECRET = 'drive-on-click-oauth';
 const TRACKED = 'drive-on-click-files';
 const LEGACY_MOUNTED = 'drive-on-click-mounted';
 const SYNC_FOLDER = 'drive-on-click-sync-folder';
+const SYNC_LOG = 'drive-on-click-sync-log';
+const MAX_SYNC_LOGS = 200;
 const DRIVE_ROOT = { id: 'root', name: '我的云端硬盘' };
 const DEFAULT_REDIRECT_URI = 'https://flaminghh.github.io/obsidian-gdrive-sync/oauth-callback.html';
 const FOLDER_CHECK_MS = 5 * 60_000;
@@ -1188,6 +1191,93 @@ class BulkModal extends Modal {
   }
 }
 
+class SyncLogModal extends Modal {
+  constructor(plugin) {
+    super(plugin.app);
+    this.plugin = plugin;
+  }
+
+  onOpen() {
+    this.setTitle('同步记录');
+    this.render();
+  }
+
+  render() {
+    const el = this.contentEl;
+    el.empty();
+
+    const scope = this.plugin.scope();
+    const summary = el.createDiv({ cls: 'drive-sync-log-summary' });
+    const accountLine = summary.createDiv();
+    accountLine.createEl('strong', { text: '账号：' });
+    accountLine.appendText(this.plugin.api ? (this.plugin.accountEmail || '已连接 Google Drive') : '未连接');
+
+    const mapLine = summary.createDiv();
+    mapLine.createEl('strong', { text: '映射：' });
+    mapLine.appendText(scope
+      ? `本地「${scope.localRoot || '整个 Vault'}」 ⇄ 云端「${folderLabel(scope.trail)}」`
+      : '尚未绑定同步目录');
+
+    const statusLine = summary.createDiv();
+    statusLine.createEl('strong', { text: '状态：' });
+    const modeDesc = scope ? (scope.syncMode === 'notes' ? '轻量模式' : '全部文件') : '';
+    const autoDesc = this.plugin.settings.autoSyncMinutes > 0
+      ? `每 ${this.plugin.settings.autoSyncMinutes} 分钟自动增量`
+      : '自动同步已关闭';
+    const lastDesc = this.plugin.lastSyncedAt ? `上次同步 ${formatLogTime(this.plugin.lastSyncedAt)}` : '本次会话尚未同步';
+    statusLine.appendText([modeDesc, autoDesc, lastDesc].filter(Boolean).join(' · '));
+
+    new Setting(el)
+      .setName('快捷操作')
+      .addButton(b => b.setButtonText('立即同步').setCta().setDisabled(!this.plugin.api || !scope).onClick(async () => {
+        b.setDisabled(true);
+        await this.plugin.sync(true);
+        this.render();
+      }))
+      .addButton(b => b.setButtonText('插件设置').onClick(() => {
+        this.close();
+        this.plugin.openSettings();
+      }))
+      .addButton(b => b.setButtonText('清空记录').setDisabled(!this.plugin.syncLogs.length).onClick(() => {
+        this.plugin.clearSyncLogs();
+        this.render();
+      }));
+
+    const list = el.createDiv({ cls: 'drive-sync-log-list' });
+    if (!this.plugin.syncLogs.length) {
+      list.createDiv({ cls: 'drive-sync-log-empty', text: '暂无同步记录。完成一次同步后，这里会显示每次上传、下载、更新和冲突详情。' });
+      return;
+    }
+
+    const iconMap = {
+      upload: 'upload',
+      download: 'download',
+      update: 'refresh-cw',
+      conflict: 'alert-triangle',
+      error: 'alert-circle',
+      ok: 'check-circle',
+      info: 'info',
+    };
+
+    for (const item of this.plugin.syncLogs) {
+      const row = list.createDiv({ cls: `drive-sync-log-item is-${item.level || 'info'}` });
+      setIcon(row.createSpan({ cls: 'drive-sync-log-icon' }), iconMap[item.level] || 'info');
+      row.createSpan({ cls: 'drive-sync-log-time', text: formatLogTime(item.ts) });
+      row.createSpan({ cls: 'drive-sync-log-text', text: item.message });
+    }
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+function formatLogTime(ts) {
+  const d = new Date(ts);
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 // ---------------------------------------------------------------------------
 // Native Obsidian Settings Tab (strictly follows Obsidian Setting.setHeading)
 // ---------------------------------------------------------------------------
@@ -1518,6 +1608,7 @@ class DriveView extends ItemView {
     }
 
     const footer = el.createDiv({ cls: 'drive-actions-footer' });
+    footer.createEl('button', { text: '同步记录' }).addEventListener('click', () => this.plugin.syncLogDialog());
     footer.createEl('button', { text: '导出跨设备凭证' }).addEventListener('click', () => this.plugin.exportCredentialsDialog());
     footer.createEl('button', { text: '断开/切换账号' }).addEventListener('click', () => void this.plugin.disconnect());
   }
@@ -1535,6 +1626,8 @@ class DriveOnClick extends Plugin {
     this.syncState = 'idle';
     this.syncDetail = '';
     this.lastSyncedAt = 0;
+    this.syncLogs = Array.isArray(this.app.loadLocalStorage(SYNC_LOG)) ? this.app.loadLocalStorage(SYNC_LOG) : [];
+    if (this.syncLogs.length && this.syncLogs[0]?.ts) this.lastSyncedAt = this.syncLogs[0].ts;
     this.syncPending = null;
     this.pendingOAuth = null;
     this.autoSyncTimerId = null;
@@ -1577,15 +1670,8 @@ class DriveOnClick extends Plugin {
     this.addRibbonIcon('hard-drive', '打开 Google Drive 同步', () => void this.show());
     if (!Platform.isMobile && typeof this.addStatusBarItem === 'function') {
       this.statusBarEl = this.addStatusBarItem();
-      this.statusBarEl.addClass('drive-statusbar');
-      this.statusBarEl.addEventListener('click', () => {
-        const sc = this.scope();
-        if (!this.api || !sc || this.getConflicts(sc).length) {
-          void this.show();
-        } else {
-          void this.sync(true);
-        }
-      });
+      this.statusBarEl.addClass('mod-clickable', 'drive-statusbar');
+      this.statusBarEl.addEventListener('click', evt => this.showStatusBarMenu(evt));
       this.updateStatusBar();
     }
     this.addCommand({ id: 'open', name: '打开 Google Drive 面板', callback: () => void this.show() });
@@ -1594,6 +1680,7 @@ class DriveOnClick extends Plugin {
     this.addCommand({ id: 'local-root', name: '设置本地同步目录与模式', callback: () => this.localRootDialog() });
     this.addCommand({ id: 'sync', name: '立即双向同步（Changes 增量）', callback: () => void this.sync(true) });
     this.addCommand({ id: 'sync-all', name: '打开双向全量对齐窗口', callback: () => this.bulkDialog() });
+    this.addCommand({ id: 'sync-log', name: '查看 Google Drive 同步记录', callback: () => this.syncLogDialog() });
 
     this.registerEvent(this.app.vault.on('delete', file => this.detachLocal(file.path)));
     this.registerEvent(this.app.vault.on('rename', (_file, previousPath) => this.detachLocal(previousPath)));
@@ -1612,6 +1699,7 @@ class DriveOnClick extends Plugin {
     this.bulkModal?.close();
     this.localRootModal?.close();
     this.exportModal?.close();
+    this.syncLogModal?.close();
   }
 
   resetAutoSyncTimer() {
@@ -2012,6 +2100,7 @@ class DriveOnClick extends Plugin {
       conflict: null,
     };
     this.tracked.push(record);
+    this.addSyncLog('upload', `上传新文件：${localFile.path}`);
     return record;
   }
 
@@ -2115,6 +2204,7 @@ class DriveOnClick extends Plugin {
     record.localMtime = createdFile.stat?.mtime || 0;
     record.localSize = createdFile.stat?.size ?? bytes.byteLength;
     this.saveTracked();
+    this.addSyncLog('download', `下载文件：${destPath}`);
     return record;
   }
 
@@ -2147,6 +2237,7 @@ class DriveOnClick extends Plugin {
     }
     record.conflict = { path: conflictPath, revision: remote };
     this.saveTracked();
+    this.addSyncLog('conflict', `发现冲突（已保留副本 ${conflictPath}）：${record.path}`);
   }
 
   async replaceLocal(local, beforeHash, bytes, scope) {
@@ -2271,11 +2362,13 @@ class DriveOnClick extends Plugin {
       }
       const refreshedLocal = vault.getAbstractFileByPath(record.path);
       this.accept(record, file, remoteHash, refreshedLocal instanceof TFile ? refreshedLocal : local);
+      this.addSyncLog('update', `拉取云端更新：${record.path}`);
       return 'updated';
     }
 
     const updated = await this.push(record, driveRevision, local, bytes, scope, signal);
     this.accept(record, updated, localHash, local);
+    this.addSyncLog('upload', `推送本地更新：${record.path}`);
     return 'updated';
   }
 
@@ -2430,6 +2523,7 @@ class DriveOnClick extends Plugin {
         this.lastSyncedAt = Date.now();
         this.syncState = res.failed ? 'error' : (res.conflicts ? 'conflict' : 'synced');
         this.syncDetail = '';
+        this.addSyncLog(res.failed ? 'error' : (res.conflicts ? 'conflict' : 'ok'), `全量对齐完成：上传 ${res.uploaded}，下载 ${res.downloaded}，更新 ${res.updated}，一致 ${res.aligned}，冲突 ${res.conflicts}，失败 ${res.failed}`);
         this.refreshViews();
       } else {
         this.updateStatusBar('idle', '');
@@ -2544,6 +2638,124 @@ class DriveOnClick extends Plugin {
     return problem;
   }
 
+  openSettings() {
+    this.app.setting?.open?.();
+    this.app.setting?.openTabById?.(this.manifest?.id || VIEW);
+  }
+
+  syncLogDialog() {
+    this.syncLogModal?.close();
+    this.syncLogModal = new SyncLogModal(this);
+    this.syncLogModal.open();
+  }
+
+  addSyncLog(level, message) {
+    this.syncLogs.unshift({ ts: Date.now(), level, message });
+    if (this.syncLogs.length > MAX_SYNC_LOGS) this.syncLogs.length = MAX_SYNC_LOGS;
+    this.app.saveLocalStorage(SYNC_LOG, this.syncLogs);
+  }
+
+  clearSyncLogs() {
+    this.syncLogs = [];
+    this.app.saveLocalStorage(SYNC_LOG, this.syncLogs);
+  }
+
+  showStatusBarMenu(evt) {
+    const menu = new Menu();
+    const scope = this.scope();
+    const conflicts = scope ? this.getConflicts(scope).length : 0;
+
+    // Top native info header item
+    menu.addItem(item => {
+      let summary = 'Google Drive · 未连接';
+      if (this.api && !scope) {
+        summary = 'Google Drive · 未绑定同步目录';
+      } else if (this.api && scope) {
+        const stateText = this.syncState === 'syncing'
+          ? (this.syncDetail || '正在同步…')
+          : conflicts > 0
+            ? `${conflicts} 项冲突待处理`
+            : this.syncState === 'error'
+              ? '上次同步失败'
+              : `已同步 · 已追踪 ${this.countTracked(scope)} 项`;
+        summary = `Drive on Click · ${stateText}`;
+      }
+      item.setTitle(summary).setIcon('hard-drive').setDisabled(true);
+    });
+
+    if (this.api && scope) {
+      menu.addItem(item => {
+        const modeText = scope.syncMode === 'notes' ? '轻量模式' : '全部文件';
+        const incText = scope.changesToken ? 'Changes 增量' : '待全量对齐';
+        item.setTitle(`${scope.localRoot || '整个 Vault'} ⇄ ${scope.folder.name}（${modeText} · ${incText}）`).setDisabled(true);
+      });
+    }
+
+    menu.addSeparator();
+
+    if (!this.api) {
+      menu.addItem(item => item
+        .setTitle('连接 / 登录 Google Drive')
+        .setIcon('log-in')
+        .onClick(() => this.connectDialog()));
+    } else {
+      menu.addItem(item => item
+        .setTitle(this.syncState === 'syncing' ? '正在同步中…' : '立即同步')
+        .setIcon('refresh-cw')
+        .setDisabled(!scope || this.syncState === 'syncing')
+        .onClick(() => void this.sync(true)));
+
+      menu.addItem(item => item
+        .setTitle('查看同步记录')
+        .setIcon('scroll-text')
+        .onClick(() => this.syncLogDialog()));
+
+      menu.addItem(item => item
+        .setTitle('打开 Google Drive 面板')
+        .setIcon('folder-open')
+        .onClick(() => void this.show()));
+
+      if (scope) {
+        menu.addItem(item => item
+          .setTitle('双向全量对齐')
+          .setIcon('folder-sync')
+          .onClick(() => this.bulkDialog()));
+
+        menu.addItem(item => item
+          .setTitle('修改本地目录与模式')
+          .setIcon('sliders-horizontal')
+          .onClick(() => this.localRootDialog()));
+      }
+
+      menu.addSeparator();
+
+      const autoOn = Number(this.settings.autoSyncMinutes) > 0;
+      menu.addItem(item => item
+        .setTitle(autoOn ? `暂停自动同步（当前每 ${this.settings.autoSyncMinutes} 分钟）` : '开启自动增量同步（每 2 分钟）')
+        .setIcon(autoOn ? 'pause' : 'play')
+        .onClick(async () => {
+          this.settings.autoSyncMinutes = autoOn ? 0 : 2;
+          await this.persistSettings();
+          this.resetAutoSyncTimer();
+          this.updateStatusBar();
+          new Notice(autoOn ? '已暂停后台自动同步。' : '已开启后台自动增量同步（每 2 分钟）。');
+        }));
+    }
+
+    menu.addSeparator();
+    menu.addItem(item => item
+      .setTitle('插件设置')
+      .setIcon('settings')
+      .onClick(() => this.openSettings()));
+
+    if (evt && typeof menu.showAtMouseEvent === 'function') {
+      menu.showAtMouseEvent(evt);
+    } else if (this.statusBarEl && typeof menu.showAtPosition === 'function') {
+      const rect = this.statusBarEl.getBoundingClientRect();
+      menu.showAtPosition({ x: rect.left, y: rect.top });
+    }
+  }
+
   updateStatusBar(overrideState, overrideText) {
     if (overrideState) this.syncState = overrideState;
     if (typeof overrideText === 'string') this.syncDetail = overrideText;
@@ -2566,12 +2778,12 @@ class DriveOnClick extends Plugin {
 
     if (!this.api) {
       icon = 'cloud-off';
-      label = 'Drive 未连接';
-      tooltip = 'Drive on Click：未连接，点击打开面板登录';
+      label = '';
+      tooltip = 'Drive on Click：未连接（点击打开菜单）';
     } else if (!scope) {
       icon = 'folder-sync';
-      label = 'Drive 未选目录';
-      tooltip = 'Drive on Click：尚未绑定同步目录，点击打开面板设置';
+      label = '';
+      tooltip = 'Drive on Click：未绑定同步目录（点击打开菜单）';
     } else if (this.syncState === 'syncing') {
       icon = 'refresh-cw';
       label = this.syncDetail || '同步中…';
@@ -2579,27 +2791,27 @@ class DriveOnClick extends Plugin {
       el.addClass('is-syncing');
     } else if (conflicts > 0) {
       icon = 'alert-triangle';
-      label = `冲突 (${conflicts})`;
-      tooltip = `Drive on Click：有 ${conflicts} 个冲突待处理（已保留双版本），点击打开面板`;
+      label = `${conflicts}`;
+      tooltip = `Drive on Click：有 ${conflicts} 个冲突待处理（点击查看菜单）`;
       el.addClass('is-conflict');
     } else if (this.syncState === 'error') {
       icon = 'alert-circle';
-      label = '同步失败';
-      tooltip = `Drive on Click：${this.syncStatus || '同步失败'} · 点击重试`;
+      label = '';
+      tooltip = `Drive on Click：${this.syncStatus || '同步失败'}（点击打开菜单）`;
       el.addClass('is-error');
     } else if (this.syncState === 'synced') {
       icon = 'check-circle';
-      label = timeStr ? `已同步 ${timeStr}` : '已同步';
-      tooltip = `Drive on Click：${this.syncStatus || '已完成同步'}${timeStr ? ` (${timeStr})` : ''} · 点击立即同步`;
+      label = '';
+      tooltip = `Drive on Click：${this.syncStatus || '已同步'}${timeStr ? ` · ${timeStr}` : ''}（点击查看记录与设置）`;
       el.addClass('is-synced');
     } else {
       icon = 'cloud';
-      label = 'Drive 就绪';
-      tooltip = 'Drive on Click：已连接，点击立即同步';
+      label = '';
+      tooltip = 'Drive on Click：已就绪（点击查看记录与设置）';
     }
 
     setIcon(el.createSpan(), icon);
-    el.createSpan({ text: label });
+    if (label) el.createSpan({ text: label });
     el.setAttribute('aria-label', tooltip);
   }
 
@@ -2728,9 +2940,13 @@ class DriveOnClick extends Plugin {
       this.syncStatus = parts.join(' · ');
       if (stats.failed) {
         this.syncState = 'error';
+        this.addSyncLog('error', `同步出现错误：${this.syncStatus}`);
       } else {
         this.lastSyncedAt = Date.now();
         this.syncState = stats.conflict ? 'conflict' : 'synced';
+        if (manual || stats.uploaded || stats.downloaded || stats.updated || stats.conflict) {
+          this.addSyncLog(stats.conflict ? 'conflict' : 'ok', `${manual ? '手动同步' : '自动增量同步'}完成：${this.syncStatus}`);
+        }
       }
       this.syncDetail = '';
       this.refreshViews();

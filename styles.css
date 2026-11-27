@@ -124,7 +124,6 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  cursor: pointer;
 }
 
 .drive-statusbar .svg-icon {
@@ -136,7 +135,7 @@
   animation: drive-on-click-spin 1.2s linear infinite;
 }
 
-.drive-statusbar.is-synced {
+.drive-statusbar.is-synced .svg-icon {
   color: var(--text-success, var(--color-green));
 }
 
@@ -151,4 +150,86 @@
 @keyframes drive-on-click-spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+.drive-sync-log-summary {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-m);
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-small);
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+.drive-sync-log-summary strong {
+  color: var(--text-normal);
+}
+
+.drive-sync-log-list {
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: var(--background-primary-alt);
+}
+
+.drive-sync-log-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-small);
+  line-height: 1.45;
+}
+
+.drive-sync-log-item:last-child {
+  border-bottom: none;
+}
+
+.drive-sync-log-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--text-muted);
+}
+
+.drive-sync-log-item.is-upload .drive-sync-log-icon,
+.drive-sync-log-item.is-download .drive-sync-log-icon,
+.drive-sync-log-item.is-update .drive-sync-log-icon {
+  color: var(--interactive-accent);
+}
+
+.drive-sync-log-item.is-ok .drive-sync-log-icon {
+  color: var(--text-success, var(--color-green));
+}
+
+.drive-sync-log-item.is-conflict .drive-sync-log-icon {
+  color: var(--text-warning, var(--color-orange));
+}
+
+.drive-sync-log-item.is-error .drive-sync-log-icon {
+  color: var(--text-error, var(--color-red));
+}
+
+.drive-sync-log-time {
+  flex: 0 0 auto;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+}
+
+.drive-sync-log-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text-normal);
+}
+
+.drive-sync-log-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
 }
