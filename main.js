@@ -2130,7 +2130,7 @@ class DriveView extends ItemView {
 }
 
 // ---------------------------------------------------------------------------
-// Main Plugin Class: DriveOnClick v3.6.0
+// Main Plugin Class: DriveOnClick v3.6.1
 // ---------------------------------------------------------------------------
 
 class DriveOnClick extends Plugin {
@@ -2882,16 +2882,61 @@ class DriveOnClick extends Plugin {
     }
   }
 
+  async pullMissingPluginFromDrive(scope, pluginId, signal) {
+    const cfgDir = this.configDir();
+    const selfId = this.selfPluginId();
+    if (!cfgDir || !pluginId || pluginId.toLowerCase() === selfId.toLowerCase()) return 0;
+    if (!this.api || typeof this.api.resolveFolderPath !== 'function') return 0;
+
+    const pluginRel = `${cfgDir}/plugins/${pluginId}`;
+    if (!this.cloudFolderCache.get(pluginRel)) this.cloudFolderCache.delete(pluginRel);
+    const folderId = await this.api.resolveFolderPath(scope.folder, pluginRel, this.cloudFolderCache, this.cloudFolderPending, signal);
+    if (!folderId) {
+      this.addSyncLog('info', `Plugin "${pluginId}" is enabled in community-plugins.json but not yet uploaded on Google Drive.`);
+      return 0;
+    }
+
+    // Recursively list and download all syncable files inside this plugin folder
+    const queue = [{ id: folderId, rel: pluginRel }];
+    const visited = new Set([folderId]);
+    let downloaded = 0;
+
+    while (queue.length) {
+      const folder = queue.pop();
+      let page = '';
+      do {
+        signal?.throwIfAborted();
+        const res = await this.api.list(folder, page, 200, signal);
+        for (const f of res.files || []) {
+          if (visited.has(f.id)) continue;
+          visited.add(f.id);
+          const childRel = `${folder.rel}/${f.name}`;
+          if (f.mimeType === FOLDER_MIME) {
+            if (isAllowedConfigFolderRel(childRel, cfgDir, selfId)) {
+              queue.push({ ...f, rel: childRel });
+            }
+          } else if (!f.shortcutDetails && isSyncableConfigRelPath(childRel, cfgDir, selfId) && isSyncableCloudConfigFile(f)) {
+            if (!await this.localPathExists(childRel)) {
+              await this.openOrTrack(f, childRel, scope, signal, null, { fastLargeCheck: true });
+              downloaded++;
+            }
+          }
+        }
+        page = res.nextPageToken || '';
+      } while (page);
+    }
+
+    if (downloaded > 0) {
+      this.addSyncLog('download', `Auto-installed missing plugin "${pluginId}" (${downloaded} files) from Google Drive`);
+    }
+    return downloaded;
+  }
+
   async applySyncedPluginStates(tracker, forceReconcile = false) {
-    const summary = { enabled: [], disabled: [], reloaded: [] };
+    const summary = { downloaded: [], enabled: [], disabled: [], reloaded: [], failed: [] };
     if (!this.settings.syncConfig) return summary;
     const cfgDir = this.configDir();
     if (!cfgDir) return summary;
-    const shouldCheckPlugins = Boolean(forceReconcile || tracker?.communityPluginsChanged || tracker?.changedPluginIds?.size);
-    if (!shouldCheckPlugins) return summary;
-
-    const pm = this.app?.plugins;
-    if (!pm) return summary;
 
     const selfId = this.selfPluginId();
     const communityPath = `${cfgDir}/community-plugins.json`;
@@ -2906,6 +2951,43 @@ class DriveOnClick extends Plugin {
       }
     } catch { /* Ignore unreadable community-plugins.json */ }
 
+    // Check if any plugin listed in community-plugins.json is missing from local disk (even if Changes API skipped older uploads!)
+    const missingPluginIds = [];
+    if (Array.isArray(desiredIds)) {
+      for (const id of desiredIds) {
+        if (id.toLowerCase() === selfId.toLowerCase()) continue;
+        const hasManifest = await this.localPathExists(`${cfgDir}/plugins/${id}/manifest.json`);
+        const hasMain = await this.localPathExists(`${cfgDir}/plugins/${id}/main.js`);
+        if (!hasManifest || !hasMain) {
+          missingPluginIds.push(id);
+        }
+      }
+    }
+
+    const shouldCheckPlugins = Boolean(
+      forceReconcile ||
+      tracker?.communityPluginsChanged ||
+      tracker?.changedPluginIds?.size ||
+      missingPluginIds.length
+    );
+    if (!shouldCheckPlugins) return summary;
+
+    const scope = this.scope();
+    if (missingPluginIds.length && scope && this.api) {
+      for (const id of missingPluginIds) {
+        try {
+          const cnt = await this.pullMissingPluginFromDrive(scope, id, this.controller.signal);
+          if (cnt > 0) summary.downloaded.push(id);
+        } catch (err) {
+          this.addSyncLog('error', `Failed to download plugin "${id}": ${err?.message || err}`);
+          summary.failed.push(id);
+        }
+      }
+    }
+
+    const pm = this.app?.plugins;
+    if (!pm) return summary;
+
     try {
       if (typeof pm.loadManifests === 'function') {
         await pm.loadManifests();
@@ -2913,8 +2995,20 @@ class DriveOnClick extends Plugin {
     } catch { /* Best-effort manifest refresh */ }
 
     const enabledSet = pm.enabledPlugins instanceof Set ? pm.enabledPlugins : null;
+    const loadedMap = pm.plugins && typeof pm.plugins === 'object' ? pm.plugins : null;
     const manifests = pm.manifests || {};
     const changedSet = tracker?.changedPluginIds instanceof Set ? tracker.changedPluginIds : new Set();
+
+    const isPluginRunning = id => (loadedMap ? Boolean(loadedMap[id]) : Boolean(enabledSet?.has(id)));
+    const startPluginLive = async id => {
+      if (typeof pm.enablePlugin === 'function') {
+        await pm.enablePlugin(id);
+      }
+      if (loadedMap && !loadedMap[id] && typeof pm.loadPlugin === 'function') {
+        await pm.loadPlugin(id);
+      }
+      enabledSet?.add(id);
+    };
 
     if (Array.isArray(desiredIds)) {
       const desiredSet = new Set(desiredIds);
@@ -2930,60 +3024,64 @@ class DriveOnClick extends Plugin {
             }
             enabledSet.delete(id);
             summary.disabled.push(id);
-          } catch { /* Non-fatal */ }
+          } catch (err) {
+            this.addSyncLog('error', `Failed to disable plugin "${id}": ${err?.message || err}`);
+            summary.failed.push(id);
+          }
         }
       }
 
-      // 2. Live-enable newly synced/enabled plugins (respecting isDesktopOnly on mobile!)
+      // 2. Live-enable newly synced/enabled plugins (checking real running state, respecting isDesktopOnly on mobile!)
       for (const id of desiredIds) {
         if (id === selfId) continue;
         const manifest = manifests[id];
         if (!manifest) continue;
         if (Platform.isMobile && manifest.isDesktopOnly) {
-          // Keep in enabledPlugins set so Mobile won't strip Desktop's plugin on later saveConfig, without loading it!
+          // Preserve in enabledPlugins set so Mobile will not strip Desktop's plugin on later saveConfig, without loading it
           enabledSet?.add(id);
           continue;
         }
-        const alreadyEnabled = enabledSet ? enabledSet.has(id) : Boolean(pm.plugins?.[id]);
-        if (!alreadyEnabled) {
+        const running = isPluginRunning(id);
+        if (!running) {
           try {
-            if (typeof pm.enablePlugin === 'function') {
-              await pm.enablePlugin(id);
-            }
-            enabledSet?.add(id);
+            await startPluginLive(id);
             summary.enabled.push(id);
-          } catch { /* Non-fatal */ }
+          } catch (err) {
+            this.addSyncLog('error', `Failed to enable plugin "${id}": ${err?.message || err}`);
+            summary.failed.push(id);
+          }
         } else if (changedSet.has(id)) {
-          // Reload already-enabled plugin whose main.js/styles.css/data.json was updated from cloud
           try {
-            if (typeof pm.disablePlugin === 'function' && typeof pm.enablePlugin === 'function') {
-              await pm.disablePlugin(id);
-              await pm.enablePlugin(id);
-              enabledSet?.add(id);
-              summary.reloaded.push(id);
-            }
-          } catch { /* Non-fatal */ }
+            if (typeof pm.disablePlugin === 'function') await pm.disablePlugin(id);
+            await startPluginLive(id);
+            summary.reloaded.push(id);
+          } catch (err) {
+            this.addSyncLog('error', `Failed to reload plugin "${id}": ${err?.message || err}`);
+            summary.failed.push(id);
+          }
         }
       }
     } else if (changedSet.size) {
-      // No community-plugins.json update, only plugin code/settings updated -> reload if currently enabled
       for (const id of changedSet) {
         if (id === selfId) continue;
         const manifest = manifests[id];
         if (!manifest || (Platform.isMobile && manifest.isDesktopOnly)) continue;
-        const alreadyEnabled = enabledSet ? enabledSet.has(id) : Boolean(pm.plugins?.[id]);
-        if (alreadyEnabled && typeof pm.disablePlugin === 'function' && typeof pm.enablePlugin === 'function') {
+        if (isPluginRunning(id)) {
           try {
-            await pm.disablePlugin(id);
-            await pm.enablePlugin(id);
+            if (typeof pm.disablePlugin === 'function') await pm.disablePlugin(id);
+            await startPluginLive(id);
             summary.reloaded.push(id);
-          } catch { /* Non-fatal */ }
+          } catch (err) {
+            this.addSyncLog('error', `Failed to reload plugin "${id}": ${err?.message || err}`);
+            summary.failed.push(id);
+          }
         }
       }
     }
 
-    if (summary.enabled.length || summary.disabled.length || summary.reloaded.length) {
+    if (summary.downloaded.length || summary.enabled.length || summary.disabled.length || summary.reloaded.length) {
       const msgParts = [];
+      if (summary.downloaded.length) msgParts.push(`installed ${summary.downloaded.join(', ')}`);
       if (summary.enabled.length) msgParts.push(`enabled ${summary.enabled.join(', ')}`);
       if (summary.disabled.length) msgParts.push(`disabled ${summary.disabled.join(', ')}`);
       if (summary.reloaded.length) msgParts.push(`reloaded ${summary.reloaded.join(', ')}`);
@@ -2994,14 +3092,18 @@ class DriveOnClick extends Plugin {
 
   formatPluginApplyNotice(tracker, applied) {
     const parts = [];
-    if (applied.enabled.length) parts.push(`enabled ${applied.enabled.join(', ')}`);
-    if (applied.disabled.length) parts.push(`disabled ${applied.disabled.join(', ')}`);
-    if (applied.reloaded.length) parts.push(`reloaded ${applied.reloaded.join(', ')}`);
+    if (applied.downloaded?.length) parts.push(`installed ${applied.downloaded.join(', ')}`);
+    if (applied.enabled?.length) parts.push(`enabled ${applied.enabled.join(', ')}`);
+    if (applied.disabled?.length) parts.push(`disabled ${applied.disabled.join(', ')}`);
+    if (applied.reloaded?.length) parts.push(`reloaded ${applied.reloaded.join(', ')}`);
     if (parts.length && !tracker.otherConfigChanged) {
       return `Plugins synced live (${parts.join('; ')}).`;
     }
     if (parts.length && tracker.otherConfigChanged) {
       return `Plugins synced live (${parts.join('; ')}); restart Obsidian for other setting changes.`;
+    }
+    if (applied.failed?.length) {
+      return `Plugin sync encountered errors (${applied.failed.join(', ')}). Check Sync activity for details.`;
     }
     return `Synced ${tracker.configUpdated} plugin/setting file(s). Restart Obsidian to apply changes.`;
   }
@@ -4301,17 +4403,16 @@ class DriveOnClick extends Plugin {
         const msg = this.formatPluginApplyNotice(stats, applied);
         this.addSyncLog('info', msg);
         new Notice(msg);
-      } else if (manual) {
-        if (this.settings.syncConfig) {
-          const applied = await this.applySyncedPluginStates(stats, true);
-          if (applied.enabled.length || applied.disabled.length || applied.reloaded.length) {
-            new Notice(this.formatPluginApplyNotice(stats, applied));
-          } else {
-            new Notice(`Drive on Click · ${this.syncStatus}`);
-          }
-        } else {
+      } else if (this.settings.syncConfig) {
+        const applied = await this.applySyncedPluginStates(stats, Boolean(manual));
+        const anyPluginAction = applied.downloaded.length || applied.enabled.length || applied.disabled.length || applied.reloaded.length;
+        if (anyPluginAction) {
+          new Notice(this.formatPluginApplyNotice(stats, applied));
+        } else if (manual) {
           new Notice(`Drive on Click · ${this.syncStatus}`);
         }
+      } else if (manual) {
+        new Notice(`Drive on Click · ${this.syncStatus}`);
       }
     }).catch(error => {
       this.syncStatus = error.message || 'Sync failed.';
