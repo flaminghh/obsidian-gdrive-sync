@@ -923,6 +923,15 @@ function isCommunityPluginsRelPath(relPath, configDir) {
   return Boolean(configDir && relPath === `${configDir}/community-plugins.json`);
 }
 
+function pluginIdFromConfigPath(relPath, configDir) {
+  if (!configDir || !relPath) return '';
+  const prefix = `${configDir}/plugins/`;
+  if (!relPath.startsWith(prefix)) return '';
+  const rest = relPath.slice(prefix.length);
+  const slash = rest.indexOf('/');
+  return slash > 0 ? rest.slice(0, slash) : '';
+}
+
 function mergeCommunityPluginsBytes(localBytes, remoteBytes) {
   let localArr, remoteArr;
   try {
@@ -1618,7 +1627,11 @@ class BulkModal extends Modal {
               `${info.updated} updated, ${info.aligned} aligned, ${info.conflicts} conflicts, ${info.failed} failed`
             );
           });
-          const restartHint = result.configUpdated > 0 ? ' Restart Obsidian to apply synced plugin/setting changes.' : '';
+          const restartHint = result.configUpdated > 0
+            ? (result.pluginsApplied && (result.pluginsApplied.enabled.length || result.pluginsApplied.disabled.length || result.pluginsApplied.reloaded.length) && !result.otherConfigChanged
+              ? ' Synced plugins applied live.'
+              : ' Restart Obsidian to apply remaining setting changes.')
+            : '';
           status.setText(
             `Complete: ${result.uploaded} uploaded, ${result.downloaded} downloaded, ${result.updated} updated, ` +
             `${result.aligned} aligned, ${result.conflicts} conflicts, ${result.failed} failed.${restartHint} ${result.problem}`.trim()
@@ -1872,7 +1885,7 @@ class DriveSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Sync plugins and settings')
-      .setDesc('Syncs Obsidian settings, themes, CSS snippets, and other community plugins across devices. Excludes workspace layouts, caches, and Drive on Click itself. Restart Obsidian after syncing to apply changes.')
+      .setDesc('Syncs Obsidian settings, themes, CSS snippets, community plugins, and plugin ON/OFF states across devices. Newly synced plugins auto-enable live (skipping desktop-only plugins on mobile), while excluding workspace layouts, caches, and Drive on Click itself.')
       .addToggle(t => t
         .setValue(Boolean(this.plugin.settings.syncConfig))
         .onChange(async val => {
@@ -2117,7 +2130,7 @@ class DriveView extends ItemView {
 }
 
 // ---------------------------------------------------------------------------
-// Main Plugin Class: DriveOnClick v3.5.2
+// Main Plugin Class: DriveOnClick v3.6.0
 // ---------------------------------------------------------------------------
 
 class DriveOnClick extends Plugin {
@@ -2851,6 +2864,146 @@ class DriveOnClick extends Plugin {
       };
     }
     return this.app.vault.createBinary(vaultPath, toArrayBuffer(bytes));
+  }
+
+  recordConfigChange(tracker, relOrPath) {
+    const cfgDir = this.configDir();
+    if (!isConfigRelPath(relOrPath, cfgDir)) return;
+    tracker.configUpdated++;
+    if (isCommunityPluginsRelPath(relOrPath, cfgDir)) {
+      tracker.communityPluginsChanged = true;
+      return;
+    }
+    const pid = pluginIdFromConfigPath(relOrPath, cfgDir);
+    if (pid && pid.toLowerCase() !== this.selfPluginId().toLowerCase()) {
+      tracker.changedPluginIds.add(pid);
+    } else {
+      tracker.otherConfigChanged = true;
+    }
+  }
+
+  async applySyncedPluginStates(tracker, forceReconcile = false) {
+    const summary = { enabled: [], disabled: [], reloaded: [] };
+    if (!this.settings.syncConfig) return summary;
+    const cfgDir = this.configDir();
+    if (!cfgDir) return summary;
+    const shouldCheckPlugins = Boolean(forceReconcile || tracker?.communityPluginsChanged || tracker?.changedPluginIds?.size);
+    if (!shouldCheckPlugins) return summary;
+
+    const pm = this.app?.plugins;
+    if (!pm) return summary;
+
+    const selfId = this.selfPluginId();
+    const communityPath = `${cfgDir}/community-plugins.json`;
+    let desiredIds = null;
+    try {
+      if (await this.localPathExists(communityPath)) {
+        const raw = await this.app.vault.adapter.readBinary(communityPath);
+        const parsed = JSON.parse(utf8Decode(new Uint8Array(raw)));
+        if (Array.isArray(parsed)) {
+          desiredIds = parsed.filter(id => typeof id === 'string' && id.trim());
+        }
+      }
+    } catch { /* Ignore unreadable community-plugins.json */ }
+
+    try {
+      if (typeof pm.loadManifests === 'function') {
+        await pm.loadManifests();
+      }
+    } catch { /* Best-effort manifest refresh */ }
+
+    const enabledSet = pm.enabledPlugins instanceof Set ? pm.enabledPlugins : null;
+    const manifests = pm.manifests || {};
+    const changedSet = tracker?.changedPluginIds instanceof Set ? tracker.changedPluginIds : new Set();
+
+    if (Array.isArray(desiredIds)) {
+      const desiredSet = new Set(desiredIds);
+      desiredSet.add(selfId);
+
+      // 1. Live-disable plugins turned OFF on another device (never disable self!)
+      if (enabledSet) {
+        for (const id of Array.from(enabledSet)) {
+          if (id === selfId || desiredSet.has(id)) continue;
+          try {
+            if (typeof pm.disablePlugin === 'function') {
+              await pm.disablePlugin(id);
+            }
+            enabledSet.delete(id);
+            summary.disabled.push(id);
+          } catch { /* Non-fatal */ }
+        }
+      }
+
+      // 2. Live-enable newly synced/enabled plugins (respecting isDesktopOnly on mobile!)
+      for (const id of desiredIds) {
+        if (id === selfId) continue;
+        const manifest = manifests[id];
+        if (!manifest) continue;
+        if (Platform.isMobile && manifest.isDesktopOnly) {
+          // Keep in enabledPlugins set so Mobile won't strip Desktop's plugin on later saveConfig, without loading it!
+          enabledSet?.add(id);
+          continue;
+        }
+        const alreadyEnabled = enabledSet ? enabledSet.has(id) : Boolean(pm.plugins?.[id]);
+        if (!alreadyEnabled) {
+          try {
+            if (typeof pm.enablePlugin === 'function') {
+              await pm.enablePlugin(id);
+            }
+            enabledSet?.add(id);
+            summary.enabled.push(id);
+          } catch { /* Non-fatal */ }
+        } else if (changedSet.has(id)) {
+          // Reload already-enabled plugin whose main.js/styles.css/data.json was updated from cloud
+          try {
+            if (typeof pm.disablePlugin === 'function' && typeof pm.enablePlugin === 'function') {
+              await pm.disablePlugin(id);
+              await pm.enablePlugin(id);
+              enabledSet?.add(id);
+              summary.reloaded.push(id);
+            }
+          } catch { /* Non-fatal */ }
+        }
+      }
+    } else if (changedSet.size) {
+      // No community-plugins.json update, only plugin code/settings updated -> reload if currently enabled
+      for (const id of changedSet) {
+        if (id === selfId) continue;
+        const manifest = manifests[id];
+        if (!manifest || (Platform.isMobile && manifest.isDesktopOnly)) continue;
+        const alreadyEnabled = enabledSet ? enabledSet.has(id) : Boolean(pm.plugins?.[id]);
+        if (alreadyEnabled && typeof pm.disablePlugin === 'function' && typeof pm.enablePlugin === 'function') {
+          try {
+            await pm.disablePlugin(id);
+            await pm.enablePlugin(id);
+            summary.reloaded.push(id);
+          } catch { /* Non-fatal */ }
+        }
+      }
+    }
+
+    if (summary.enabled.length || summary.disabled.length || summary.reloaded.length) {
+      const msgParts = [];
+      if (summary.enabled.length) msgParts.push(`enabled ${summary.enabled.join(', ')}`);
+      if (summary.disabled.length) msgParts.push(`disabled ${summary.disabled.join(', ')}`);
+      if (summary.reloaded.length) msgParts.push(`reloaded ${summary.reloaded.join(', ')}`);
+      this.addSyncLog('ok', `Live-synced plugins: ${msgParts.join('; ')}`);
+    }
+    return summary;
+  }
+
+  formatPluginApplyNotice(tracker, applied) {
+    const parts = [];
+    if (applied.enabled.length) parts.push(`enabled ${applied.enabled.join(', ')}`);
+    if (applied.disabled.length) parts.push(`disabled ${applied.disabled.join(', ')}`);
+    if (applied.reloaded.length) parts.push(`reloaded ${applied.reloaded.join(', ')}`);
+    if (parts.length && !tracker.otherConfigChanged) {
+      return `Plugins synced live (${parts.join('; ')}).`;
+    }
+    if (parts.length && tracker.otherConfigChanged) {
+      return `Plugins synced live (${parts.join('; ')}); restart Obsidian for other setting changes.`;
+    }
+    return `Synced ${tracker.configUpdated} plugin/setting file(s). Restart Obsidian to apply changes.`;
   }
 
   async openLocal(vaultPath) {
@@ -3767,9 +3920,11 @@ class DriveOnClick extends Plugin {
         conflicts: 0,
         failed: 0,
         configUpdated: 0,
+        communityPluginsChanged: false,
+        otherConfigChanged: false,
+        changedPluginIds: new Set(),
         problem: '',
       };
-      const cfgDir = this.configDir();
 
       this.updateStatusBar('syncing', `Syncing 0/${plan.total}`);
       const checkpoint = () => {
@@ -3787,7 +3942,7 @@ class DriveOnClick extends Plugin {
             if (state === 'conflict') res.conflicts++;
             else if (state === 'pulled' || state === 'pushed' || state === 'updated') {
               res.updated++;
-              if (state === 'pulled' && isConfigRelPath(item.rel, cfgDir)) res.configUpdated++;
+              if (state === 'pulled') this.recordConfigChange(res, item.rel);
             } else if (state === 'clean' || state === 'aligned') res.aligned++;
             else res.failed++;
           } catch (error) {
@@ -3820,7 +3975,7 @@ class DriveOnClick extends Plugin {
           try {
             await this.openOrTrack(cld.file, cld.rel, scope, signal);
             res.downloaded++;
-            if (isConfigRelPath(cld.rel, cfgDir)) res.configUpdated++;
+            this.recordConfigChange(res, cld.rel);
           } catch (error) {
             res.failed++;
             res.problem ||= error.message;
@@ -3844,6 +3999,10 @@ class DriveOnClick extends Plugin {
         this.lastSyncedAt = Date.now();
         this.syncState = res.failed ? 'error' : (res.conflicts ? 'conflict' : 'synced');
         this.syncDetail = '';
+        if (res.configUpdated > 0) {
+          res.pluginsApplied = await this.applySyncedPluginStates(res);
+          new Notice(this.formatPluginApplyNotice(res, res.pluginsApplied));
+        }
         this.addSyncLog(
           res.failed ? 'error' : (res.conflicts ? 'conflict' : 'ok'),
           `Full sync finished: ${res.uploaded} uploaded, ${res.downloaded} downloaded, ${res.updated} updated, ${res.aligned} aligned, ${res.conflicts} conflicts, ${res.failed} failed`
@@ -3881,7 +4040,7 @@ class DriveOnClick extends Plugin {
           if (st === 'conflict') stats.conflict++;
           else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
             stats.updated++;
-            if (st === 'pulled' && this.isConfigPath(tracked.path)) stats.configUpdated++;
+            if (st === 'pulled') this.recordConfigChange(stats, tracked.path);
           } else stats.clean++;
         } catch (error) {
           stats.failed++;
@@ -3906,13 +4065,13 @@ class DriveOnClick extends Plugin {
           if (st === 'conflict') stats.conflict++;
           else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
             stats.updated++;
-            if (st === 'pulled' && isCfg) stats.configUpdated++;
+            if (st === 'pulled') this.recordConfigChange(stats, rel);
           } else stats.clean++;
         } else {
           if (scope.syncMode === 'notes' && !isLightweightSyncFile(rel, cfgDir)) continue;
           await this.openOrTrack(file, rel, scope, signal);
           stats.downloaded++;
-          if (isCfg) stats.configUpdated++;
+          this.recordConfigChange(stats, rel);
         }
       } catch (error) {
         stats.failed++;
@@ -3945,7 +4104,7 @@ class DriveOnClick extends Plugin {
           if (st === 'conflict') stats.conflict++;
           else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
             stats.updated++;
-            if (st === 'pulled' && this.isConfigPath(rec.path)) stats.configUpdated++;
+            if (st === 'pulled') this.recordConfigChange(stats, rec.path);
           } else stats.clean++;
         } catch (error) {
           stats.failed++;
@@ -3997,8 +4156,18 @@ class DriveOnClick extends Plugin {
 
     this.syncPending = this.enqueue(async () => {
       const signal = this.controller.signal;
-      const cfgDir = this.configDir();
-      const stats = { clean: 0, uploaded: 0, downloaded: 0, updated: 0, conflict: 0, failed: 0, configUpdated: 0 };
+      const stats = {
+        clean: 0,
+        uploaded: 0,
+        downloaded: 0,
+        updated: 0,
+        conflict: 0,
+        failed: 0,
+        configUpdated: 0,
+        communityPluginsChanged: false,
+        otherConfigChanged: false,
+        changedPluginIds: new Set(),
+      };
       let problem = '';
       this.updateStatusBar('syncing', 'Syncing…');
 
@@ -4033,7 +4202,7 @@ class DriveOnClick extends Plugin {
                 if (st === 'conflict') stats.conflict++;
                 else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
                   stats.updated++;
-                  if (st === 'pulled' && isConfigRelPath(item.rel, cfgDir)) stats.configUpdated++;
+                  if (st === 'pulled') this.recordConfigChange(stats, item.rel);
                 } else stats.clean++;
               } catch (error) {
                 stats.failed++;
@@ -4057,7 +4226,7 @@ class DriveOnClick extends Plugin {
               try {
                 await this.openOrTrack(cld.file, cld.rel, scope, signal);
                 stats.downloaded++;
-                if (isConfigRelPath(cld.rel, cfgDir)) stats.configUpdated++;
+                this.recordConfigChange(stats, cld.rel);
               } catch (error) {
                 stats.failed++;
                 problem ||= error.message;
@@ -4091,7 +4260,7 @@ class DriveOnClick extends Plugin {
               if (st === 'conflict') stats.conflict++;
               else if (st === 'pulled' || st === 'pushed' || st === 'updated') {
                 stats.updated++;
-                if (st === 'pulled' && this.isConfigPath(record.path)) stats.configUpdated++;
+                if (st === 'pulled') this.recordConfigChange(stats, record.path);
               } else stats.clean++;
             } catch (error) {
               stats.failed++;
@@ -4128,10 +4297,21 @@ class DriveOnClick extends Plugin {
       this.syncDetail = '';
       this.refreshViews();
       if (stats.configUpdated > 0) {
-        this.addSyncLog('info', `Synced ${stats.configUpdated} plugin/setting file(s). Restart Obsidian to load newly synced plugins.`);
-        new Notice(`Synced ${stats.configUpdated} plugin/setting file(s). Restart Obsidian to load newly synced plugins.`);
+        const applied = await this.applySyncedPluginStates(stats);
+        const msg = this.formatPluginApplyNotice(stats, applied);
+        this.addSyncLog('info', msg);
+        new Notice(msg);
       } else if (manual) {
-        new Notice(`Drive on Click · ${this.syncStatus}`);
+        if (this.settings.syncConfig) {
+          const applied = await this.applySyncedPluginStates(stats, true);
+          if (applied.enabled.length || applied.disabled.length || applied.reloaded.length) {
+            new Notice(this.formatPluginApplyNotice(stats, applied));
+          } else {
+            new Notice(`Drive on Click · ${this.syncStatus}`);
+          }
+        } else {
+          new Notice(`Drive on Click · ${this.syncStatus}`);
+        }
       }
     }).catch(error => {
       this.syncStatus = error.message || 'Sync failed.';
