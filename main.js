@@ -39,7 +39,8 @@ const NOTE_EXTENSIONS = /\.(md|canvas|base)$/i;
 const LIGHTWEIGHT_EXTENSIONS = /\.(md|canvas|base|db)$/i;
 const IMAGE_EXTENSIONS = /\.(png|apng|jpe?g|webp|gif|bmp|avif|svg|ico)$/i;
 const AUTO_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
-const AUTO_IMAGE_CONCURRENCY = 3;
+const AUTO_IMAGE_CONCURRENCY = 5;
+const FAST_MD5_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const MISSING_CACHE_TTL_MS = 5 * 60_000;
 const PDF_EXTENSION = /\.pdf$/i;
 const CONFIG_EXTENSIONS = /\.(json|js|mjs|cjs|css|wasm|txt|md|svg|png|jpe?g|webp|woff2?|ttf|otf|yaml|yml)$/i;
@@ -96,6 +97,7 @@ function toUint8(input) {
 
 function toArrayBuffer(bytes) {
   const u8 = toUint8(bytes);
+  if (u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength) return u8.buffer;
   return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
 }
 
@@ -199,15 +201,8 @@ for (let i = 0; i < 64; i++) {
 function md5Hex(input) {
   const src = toUint8(input);
   const len = src.byteLength;
-  const bitLen = len * 8;
-  const padLen = ((55 - (len % 64)) + 64) % 64;
-  const total = len + 1 + padLen + 8;
-  const buf = new Uint8Array(total);
-  buf.set(src, 0);
-  buf[len] = 0x80;
-  const view = new DataView(buf.buffer);
-  view.setUint32(total - 8, bitLen >>> 0, true);
-  view.setUint32(total - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
+  const fullLen = len - (len % 64);
+  const srcView = new DataView(src.buffer, src.byteOffset, len);
 
   let a0 = 0x67452301;
   let b0 = 0xefcdab89;
@@ -215,7 +210,7 @@ function md5Hex(input) {
   let d0 = 0x10325476;
   const M = new Uint32Array(16);
 
-  for (let offset = 0; offset < total; offset += 64) {
+  const processBlock = (view, offset) => {
     for (let j = 0; j < 16; j++) M[j] = view.getUint32(offset + j * 4, true);
     let A = a0;
     let B = b0;
@@ -247,6 +242,24 @@ function md5Hex(input) {
     b0 = (b0 + B) | 0;
     c0 = (c0 + C) | 0;
     d0 = (d0 + D) | 0;
+  };
+
+  for (let offset = 0; offset < fullLen; offset += 64) {
+    processBlock(srcView, offset);
+  }
+
+  const rem = len - fullLen;
+  const tailLen = rem < 56 ? 64 : 128;
+  const tail = new Uint8Array(tailLen);
+  if (rem > 0) tail.set(src.subarray(fullLen), 0);
+  tail[rem] = 0x80;
+  const tailView = new DataView(tail.buffer);
+  const bitLen = len * 8;
+  tailView.setUint32(tailLen - 8, bitLen >>> 0, true);
+  tailView.setUint32(tailLen - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
+
+  for (let offset = 0; offset < tailLen; offset += 64) {
+    processBlock(tailView, offset);
   }
 
   const out = new Uint8Array(16);
@@ -689,15 +702,22 @@ class DriveApi {
     return { id: user.permissionId, email: user.emailAddress || '' };
   }
 
-  async download(file, signal) {
+  async download(file, signal, options = {}) {
     const limit = maxBytes();
-    if (Number(file.size) > limit) {
+    const expectedSize = Number(file.size || 0);
+    if (expectedSize > limit) {
       throw new DriveError(`File exceeds ${maxBytesLabel()}. Open it in Google Drive web instead.`);
     }
     const url = `${FILES_API}/${encodeURIComponent(file.id)}?alt=media&supportsAllDrives=true`;
     const { bytes } = await this.call(url, { headers: resourceHeaders(file), limit, signal });
-    if (file.md5Checksum && file.md5Checksum !== sum(bytes)) {
-      throw new DriveError('Remote file changed during download. Please try again.', 412);
+    if (file.md5Checksum) {
+      const fastOk = Boolean(options.fastLargeCheck) &&
+        bytes.byteLength > FAST_MD5_THRESHOLD_BYTES &&
+        expectedSize > 0 &&
+        bytes.byteLength === expectedSize;
+      if (!fastOk && file.md5Checksum !== sum(bytes)) {
+        throw new DriveError('Remote file changed during download. Please try again.', 412);
+      }
     }
     return bytes;
   }
@@ -801,23 +821,69 @@ class DriveApi {
     return data.files?.[0] || null;
   }
 
-  async findByRelPath(rootFolder, relPath, folderCache = new Map(), signal) {
-    const segments = String(relPath || '').split('/').filter(Boolean);
-    if (!segments.length) return null;
+  async resolveFolderPath(rootFolder, folderRel, folderCache = new Map(), pendingMap = null, signal) {
+    const segments = String(folderRel || '').split('/').filter(Boolean);
     let parentId = rootFolder.id;
     let curRel = '';
-    for (let i = 0; i < segments.length - 1; i++) {
-      const seg = segments[i];
+    for (const seg of segments) {
       curRel = curRel ? `${curRel}/${seg}` : seg;
       if (folderCache.has(curRel)) {
-        parentId = folderCache.get(curRel);
+        const cached = folderCache.get(curRel);
+        if (!cached) return null;
+        parentId = cached;
         continue;
       }
-      const folder = await this.findChild(parentId, seg, true, signal);
-      if (!folder) return null;
-      folderCache.set(curRel, folder.id);
-      parentId = folder.id;
+      const key = `${rootFolder.id}:${curRel}`;
+      let promise = pendingMap?.get(key);
+      if (!promise) {
+        const pId = parentId;
+        promise = this.findChild(pId, seg, true, signal).then(folder => {
+          const fid = folder?.id || '';
+          folderCache.set(curRel, fid);
+          return fid;
+        }).finally(() => {
+          pendingMap?.delete(key);
+        });
+        pendingMap?.set(key, promise);
+      }
+      const resolvedId = await promise;
+      if (!resolvedId) return null;
+      parentId = resolvedId;
     }
+    return parentId;
+  }
+
+  async findChildrenBatch(parentId, names, signal) {
+    const out = new Map();
+    const unique = Array.from(new Set(names.filter(Boolean)));
+    if (!unique.length) return out;
+    const safeParent = String(parentId || '').replace(/['\\]/g, '\\$&');
+    const chunkSize = 20;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const slice = unique.slice(i, i + chunkSize);
+      const nameOr = slice.map(n => `name = '${String(n).replace(/['\\]/g, '\\$&')}'`).join(' or ');
+      const url = new URL(FILES_API);
+      url.search = new URLSearchParams({
+        q: `trashed = false and '${safeParent}' in parents and mimeType != '${FOLDER_MIME}' and (${nameOr})`,
+        pageSize: String(Math.min(100, slice.length * 2)),
+        supportsAllDrives: 'true',
+        includeItemsFromAllDrives: 'true',
+        fields: `files(${FILE_FIELDS})`,
+      });
+      const data = parseJsonBytes((await this.call(url, { signal })).bytes);
+      for (const f of data.files || []) {
+        if (!out.has(f.name)) out.set(f.name, f);
+      }
+    }
+    return out;
+  }
+
+  async findByRelPath(rootFolder, relPath, folderCache = new Map(), signal, pendingMap = null) {
+    const segments = String(relPath || '').split('/').filter(Boolean);
+    if (!segments.length) return null;
+    const folderRel = segments.slice(0, -1).join('/');
+    const parentId = await this.resolveFolderPath(rootFolder, folderRel, folderCache, pendingMap, signal);
+    if (!parentId) return null;
     const fileName = segments[segments.length - 1];
     return this.findChild(parentId, fileName, false, signal);
   }
@@ -2025,7 +2091,7 @@ class DriveView extends ItemView {
 }
 
 // ---------------------------------------------------------------------------
-// Main Plugin Class: DriveOnClick v3.5.0
+// Main Plugin Class: DriveOnClick v3.5.1
 // ---------------------------------------------------------------------------
 
 class DriveOnClick extends Plugin {
@@ -2047,6 +2113,9 @@ class DriveOnClick extends Plugin {
     this.noteHydrations = new Map();
     this.missingCloudCache = new Map();
     this.cloudFolderCache = new Map();
+    this.cloudFolderPending = new Map();
+    this.cloudIndexSaveTimer = null;
+    this.startupSyncTimer = null;
     this._origOpenLinkText = null;
 
     const rawData = (await this.loadData()) || {};
@@ -2112,9 +2181,14 @@ class DriveOnClick extends Plugin {
     }
     this.resetAutoSyncTimer();
     this.app.workspace.onLayoutReady(() => {
-      void this.sync(false);
       const active = this.app.workspace.getActiveFile?.();
       if (active instanceof TFile && active.extension === 'md') void this.hydrateNoteImages(active);
+      // Give initial active note images a short head start on mobile before startup background sync
+      const delayMs = Platform.isMobile ? 2500 : 800;
+      this.startupSyncTimer = window.setTimeout(() => {
+        this.startupSyncTimer = null;
+        if (!this.controller.signal.aborted) void this.sync(false);
+      }, delayMs);
     });
   }
 
@@ -2128,6 +2202,15 @@ class DriveOnClick extends Plugin {
     if (this.autoSyncTimerId !== null) {
       window.clearInterval(this.autoSyncTimerId);
       this.autoSyncTimerId = null;
+    }
+    if (this.startupSyncTimer !== null) {
+      window.clearTimeout(this.startupSyncTimer);
+      this.startupSyncTimer = null;
+    }
+    if (this.cloudIndexSaveTimer !== null) {
+      window.clearTimeout(this.cloudIndexSaveTimer);
+      this.cloudIndexSaveTimer = null;
+      if (this.cloudIndex) this.app.saveLocalStorage(CLOUD_INDEX, this.cloudIndex);
     }
     this.connectModal?.close();
     this.bulkModal?.close();
@@ -2764,8 +2847,21 @@ class DriveOnClick extends Plugin {
   clearCloudIndex() {
     this.cloudIndex = null;
     this.cloudFolderCache.clear();
+    this.cloudFolderPending.clear();
     this.missingCloudCache.clear();
+    if (this.cloudIndexSaveTimer !== null) {
+      window.clearTimeout(this.cloudIndexSaveTimer);
+      this.cloudIndexSaveTimer = null;
+    }
     this.app.saveLocalStorage(CLOUD_INDEX, null);
+  }
+
+  scheduleSaveCloudIndex() {
+    if (this.cloudIndexSaveTimer !== null) return;
+    this.cloudIndexSaveTimer = window.setTimeout(() => {
+      this.cloudIndexSaveTimer = null;
+      if (this.cloudIndex) this.app.saveLocalStorage(CLOUD_INDEX, this.cloudIndex);
+    }, 500);
   }
 
   saveCloudIndexFromScan(scope, cloud) {
@@ -2776,6 +2872,10 @@ class DriveOnClick extends Plugin {
     }
     this.cloudIndex = { account: this.account, scopeId: scope.folder.id, byRel };
     this.cloudFolderCache = new Map(cloud.folderIds || []);
+    if (this.cloudIndexSaveTimer !== null) {
+      window.clearTimeout(this.cloudIndexSaveTimer);
+      this.cloudIndexSaveTimer = null;
+    }
     this.app.saveLocalStorage(CLOUD_INDEX, this.cloudIndex);
   }
 
@@ -2791,7 +2891,7 @@ class DriveOnClick extends Plugin {
       file.md5Checksum || '',
       file.version || '',
     ];
-    this.app.saveLocalStorage(CLOUD_INDEX, this.cloudIndex);
+    this.scheduleSaveCloudIndex();
   }
 
   lookupCloudIndex(scope, relPath, fileName) {
@@ -2830,9 +2930,9 @@ class DriveOnClick extends Plugin {
     const indexed = this.lookupCloudIndex(scope, relPath, fileName);
     if (indexed) return indexed;
 
-    // Tier 2: Direct path walk in Drive sync folder (1-3 lightweight API calls)
+    // Tier 2: Direct path walk in Drive sync folder (deduplicated folder lookups)
     if (relPath && typeof this.api.findByRelPath === 'function') {
-      const direct = await this.api.findByRelPath(scope.folder, relPath, this.cloudFolderCache, signal);
+      const direct = await this.api.findByRelPath(scope.folder, relPath, this.cloudFolderCache, signal, this.cloudFolderPending);
       if (direct && !direct.trashed && isSyncableCloud(direct)) {
         this.upsertCloudIndexEntry(scope, relPath, direct);
         return { rel: relPath, file: direct };
@@ -2905,7 +3005,7 @@ class DriveOnClick extends Plugin {
     const dedupKey = `${scope.folder.id}:${relPath || fileName}`;
     let task = this.onDemandDownloads.get(dedupKey);
     if (!task) {
-      const loadingNotice = new Notice(`Downloading "${fileName || decodedPath}" from Google Drive…`, 0);
+      const loadingNotice = new Notice(`Locating "${fileName || decodedPath}" on Google Drive…`, 0);
       task = (async () => {
         try {
           const signal = this.controller.signal;
@@ -2913,7 +3013,12 @@ class DriveOnClick extends Plugin {
           if (!found) {
             throw new DriveError(`Attachment not found in Google Drive sync folder: ${fileName || decodedPath}`);
           }
-          const record = await this.enqueue(() => this.openOrTrack(found.file, found.rel, scope, signal));
+          const sz = Number(found.file.size || 0);
+          loadingNotice.setMessage?.(
+            `Downloading "${fileName || decodedPath}"${sz > 0 ? ` (${formatSize(sz)})` : ''}…`
+          );
+          // Run directly without waiting behind background sync queue!
+          const record = await this.openOrTrack(found.file, found.rel, scope, signal, null, { fastLargeCheck: true });
           this.refreshViews();
           return record;
         } finally {
@@ -2981,7 +3086,48 @@ class DriveOnClick extends Plugin {
     }
   }
 
-  async downloadEmbeddedImage(scope, relPath, fileName, signal) {
+  async resolveEmbeddedImagesBatch(scope, missingItems, signal) {
+    const resolved = new Map();
+    const byFolder = new Map();
+
+    for (const item of missingItems) {
+      const key = item.relPath || item.fileName;
+      const indexed = this.lookupCloudIndex(scope, item.relPath, item.fileName);
+      if (indexed) {
+        resolved.set(key, indexed);
+        continue;
+      }
+      if (item.relPath && item.relPath.includes('/')) {
+        const slash = item.relPath.lastIndexOf('/');
+        const folderRel = item.relPath.slice(0, slash);
+        const name = item.relPath.slice(slash + 1);
+        if (!byFolder.has(folderRel)) byFolder.set(folderRel, []);
+        byFolder.get(folderRel).push({ key, relPath: item.relPath, name });
+      }
+    }
+
+    // Batch-query each shared folder ONCE instead of N separate round-trips!
+    if (byFolder.size && typeof this.api.resolveFolderPath === 'function' && typeof this.api.findChildrenBatch === 'function') {
+      await Promise.all(Array.from(byFolder.entries()).map(async ([folderRel, entries]) => {
+        try {
+          const folderId = await this.api.resolveFolderPath(scope.folder, folderRel, this.cloudFolderCache, this.cloudFolderPending, signal);
+          if (!folderId) return;
+          const foundMap = await this.api.findChildrenBatch(folderId, entries.map(e => e.name), signal);
+          for (const entry of entries) {
+            const f = foundMap.get(entry.name);
+            if (f && !f.trashed && isSyncableCloud(f)) {
+              this.upsertCloudIndexEntry(scope, entry.relPath, f);
+              resolved.set(entry.key, { rel: entry.relPath, file: f });
+            }
+          }
+        } catch { /* Fall back per-item below */ }
+      }));
+    }
+
+    return resolved;
+  }
+
+  async downloadEmbeddedImage(scope, relPath, fileName, signal, preResolved = null) {
     const cacheKey = `${scope.folder.id}:${relPath || fileName}`;
     const missingTs = this.missingCloudCache.get(cacheKey);
     if (missingTs && Date.now() - missingTs < MISSING_CACHE_TTL_MS) return null;
@@ -2990,7 +3136,7 @@ class DriveOnClick extends Plugin {
     if (!task) {
       task = (async () => {
         try {
-          const found = await this.findCloudFileForOnDemand(scope, relPath, fileName, signal);
+          const found = preResolved || await this.findCloudFileForOnDemand(scope, relPath, fileName, signal);
           if (!found) {
             this.missingCloudCache.set(cacheKey, Date.now());
             return null;
@@ -3002,8 +3148,12 @@ class DriveOnClick extends Plugin {
           if (fileMeta.trashed || !isSyncableCloud(fileMeta) || Number(fileMeta.size) > AUTO_IMAGE_MAX_BYTES) {
             return null;
           }
-          const bytes = await this.api.download(fileMeta, signal);
-          return await this.enqueue(() => this.openOrTrack(fileMeta, found.rel, scope, signal, bytes));
+          const bytes = await this.api.download(fileMeta, signal, { fastLargeCheck: true });
+          // Commit directly without blocking behind the background sync queue!
+          return await this.openOrTrack(fileMeta, found.rel, scope, signal, bytes, {
+            fastLargeCheck: true,
+            deferSaveTracked: true,
+          });
         } finally {
           this.onDemandDownloads.delete(cacheKey);
         }
@@ -3044,45 +3194,60 @@ class DriveOnClick extends Plugin {
           const missingTs = this.missingCloudCache.get(`${scope.folder.id}:${key}`);
           if (missingTs && Date.now() - missingTs < MISSING_CACHE_TTL_MS) continue;
           seenKeys.add(key);
-          missing.push({ relPath, fileName });
+          missing.push({ key, relPath, fileName });
         }
 
         if (!missing.length) return;
         const signal = this.controller.signal;
+        const total = missing.length;
         const notice = new Notice(
-          missing.length === 1
-            ? `Loading image "${missing[0].fileName}" from Google Drive…`
-            : `Loading ${missing.length} images from Google Drive…`,
+          total === 1
+            ? `Loading image "${missing[0].fileName}"…`
+            : `Loading images (0/${total})…`,
           0
         );
         const downloadedByPath = new Map();
+        let finished = 0;
         let nextIdx = 0;
 
-        const worker = async () => {
-          while (nextIdx < missing.length) {
-            if (signal.aborted || this.scope() !== scope || !this.isNoteStillOpen(noteFile.path)) return;
-            const item = missing[nextIdx++];
-            try {
-              const record = await this.downloadEmbeddedImage(scope, item.relPath, item.fileName, signal);
-              if (record?.path) {
-                const tfile = this.app.vault.getAbstractFileByPath(record.path);
-                if (tfile instanceof TFile) {
-                  downloadedByPath.set(tfile.path, tfile);
-                }
-              }
-            } catch { /* Individual missing image is non-fatal */ }
-          }
-        };
-
         try {
-          const poolSize = Math.min(AUTO_IMAGE_CONCURRENCY, missing.length);
+          const preResolvedMap = await this.resolveEmbeddedImagesBatch(scope, missing, signal);
+
+          const worker = async () => {
+            while (nextIdx < total) {
+              if (signal.aborted || this.scope() !== scope || !this.isNoteStillOpen(noteFile.path)) return;
+              const item = missing[nextIdx++];
+              try {
+                const record = await this.downloadEmbeddedImage(
+                  scope,
+                  item.relPath,
+                  item.fileName,
+                  signal,
+                  preResolvedMap.get(item.key) || null
+                );
+                if (record?.path) {
+                  const tfile = this.app.vault.getAbstractFileByPath(record.path);
+                  if (tfile instanceof TFile) {
+                    downloadedByPath.set(tfile.path, tfile);
+                    // Progressive in-place pop-in as each individual image arrives!
+                    this.refreshOpenNoteEmbeds(noteFile.path, new Map([[tfile.path, tfile]]), true);
+                  }
+                }
+              } catch { /* Individual missing image is non-fatal */ }
+              finished++;
+              if (total > 1) notice.setMessage?.(`Loading images (${finished}/${total})…`);
+            }
+          };
+
+          const poolSize = Math.min(AUTO_IMAGE_CONCURRENCY, total);
           await Promise.all(Array.from({ length: poolSize }, () => worker()));
         } finally {
           notice.hide?.();
         }
 
         if (downloadedByPath.size) {
-          this.refreshOpenNoteEmbeds(noteFile.path, downloadedByPath);
+          this.saveTracked();
+          this.refreshOpenNoteEmbeds(noteFile.path, downloadedByPath, false);
           window.setTimeout(() => {
             if (!signal.aborted && this.isNoteStillOpen(noteFile.path)) {
               this.refreshOpenNoteEmbeds(noteFile.path, downloadedByPath, true);
@@ -3213,7 +3378,7 @@ class DriveOnClick extends Plugin {
     return 'conflict';
   }
 
-  async openOrTrack(requested, relPath, scope, signal, prefetchedBytes = null) {
+  async openOrTrack(requested, relPath, scope, signal, prefetchedBytes = null, options = {}) {
     this.requireScope(scope);
     const existing = this.record(requested.id);
     let local;
@@ -3233,8 +3398,13 @@ class DriveOnClick extends Plugin {
       this.saveTracked();
       return existing;
     }
-    const bytes = prefetchedBytes ? toUint8(prefetchedBytes) : await this.api.download(file, signal);
+    const bytes = prefetchedBytes
+      ? toUint8(prefetchedBytes)
+      : await this.api.download(file, signal, { fastLargeCheck: Boolean(options.fastLargeCheck) });
     this.requireScope(scope);
+
+    // Reuse Drive's already-verified md5Checksum instead of re-hashing the whole buffer!
+    const localHash = file.md5Checksum ? file.md5Checksum : sum(bytes);
 
     const isCfg = isConfigRelPath(relPath, this.configDir());
     let basePath;
@@ -3263,7 +3433,7 @@ class DriveOnClick extends Plugin {
       resourceKey: file.resourceKey || requested.resourceKey || '',
       path: destPath,
       scopeId: scope.folder.id,
-      localHash: sum(bytes),
+      localHash,
       localMtime: 0,
       localSize: bytes.byteLength,
       driveRevision: signature(file),
@@ -3272,12 +3442,12 @@ class DriveOnClick extends Plugin {
       conflict: null,
     });
     if (!existing) this.tracked.push(record);
-    this.saveTracked();
+    if (!options.deferSaveTracked) this.saveTracked();
     const createdFile = await this.createLocalFile(destPath, bytes, isCfg);
     record.pending = false;
     record.localMtime = createdFile.stat?.mtime || 0;
     record.localSize = createdFile.stat?.size ?? bytes.byteLength;
-    this.saveTracked();
+    if (!options.deferSaveTracked) this.saveTracked();
     this.addSyncLog('download', `Downloaded file: ${destPath}`);
     return record;
   }
