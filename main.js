@@ -869,6 +869,18 @@ class DriveApi {
     return created;
   }
 
+  async trashFile(fileId, signal) {
+    const url = new URL(`${FILES_API}/${encodeURIComponent(fileId)}`);
+    url.search = new URLSearchParams({ supportsAllDrives: 'true', fields: 'id,trashed' });
+    const response = await this.call(url, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: JSON.stringify({ trashed: true }),
+      signal,
+    });
+    return parseJsonBytes(response.bytes);
+  }
+
   async findChild(parentId, name, wantFolder, signal) {
     const safeParent = String(parentId || '').replace(/['\\]/g, '\\$&');
     const safeName = String(name || '').replace(/['\\]/g, '\\$&');
@@ -998,18 +1010,35 @@ function pluginIdFromConfigPath(relPath, configDir) {
   return slash > 0 ? rest.slice(0, slash) : '';
 }
 
-function mergeCommunityPluginsBytes(localBytes, remoteBytes) {
-  let localArr, remoteArr;
+function parsePluginIdList(bytes) {
   try {
-    localArr = JSON.parse(utf8Decode(localBytes));
-    remoteArr = JSON.parse(utf8Decode(remoteBytes));
+    const parsed = JSON.parse(utf8Decode(bytes));
+    if (!Array.isArray(parsed)) return null;
+    return parsed.filter(id => typeof id === 'string' && id.trim());
   } catch {
     return null;
   }
-  if (!Array.isArray(localArr) || !Array.isArray(remoteArr)) return null;
+}
+
+function mergeCommunityPluginsBytes(localBytes, remoteBytes, baseIds = null, removedIds = null) {
+  const localArr = parsePluginIdList(localBytes);
+  const remoteArr = parsePluginIdList(remoteBytes);
+  if (!localArr || !remoteArr) return null;
+
+  const localSet = new Set(localArr);
+  const remoteSet = new Set(remoteArr);
+  const dropped = new Set(removedIds ? Array.from(removedIds) : []);
+  if (Array.isArray(baseIds) && baseIds.length) {
+    for (const id of baseIds) {
+      if (!localSet.has(id) || !remoteSet.has(id)) {
+        dropped.add(id);
+      }
+    }
+  }
+
   const merged = [];
   for (const id of [...localArr, ...remoteArr]) {
-    if (typeof id === 'string' && id.trim() && !merged.includes(id)) {
+    if (!dropped.has(id) && !merged.includes(id)) {
       merged.push(id);
     }
   }
@@ -2331,6 +2360,10 @@ class BulkModal extends Modal {
     });
 
     try {
+      this.plugin.recentUninstalledPlugins.clear();
+      if (this.plugin.settings.syncConfig) {
+        try { await this.plugin.reconcileLocalPluginUninstalls(this.scope, signal); } catch { /* Non-fatal */ }
+      }
       const scanOpts = this.plugin.scanOptions();
       const cloud = await scanDrive(this.plugin.api, this.scope, signal, found => {
         status.setText(`Scanning Google Drive (${found} syncable files found)…`);
@@ -3024,6 +3057,7 @@ class DriveOnClick extends Plugin {
     this.selfWritingPaths = new Map();
     this.inflightDownloadPaths = new Set();
     this.localFolderPending = new Map();
+    this.recentUninstalledPlugins = new Set();
     this.largeDownloadGate = new AsyncSemaphore(Platform.isMobile ? 2 : 3);
     this.batchDepth = 0;
     this.trackedDirty = false;
@@ -4070,6 +4104,109 @@ class DriveOnClick extends Plugin {
     }
   }
 
+  async removeLocalConfigFolder(folderPath) {
+    const adapter = this.app.vault.adapter;
+    if (!adapter?.exists) return false;
+    const clean = cleanLocalRoot(folderPath);
+    if (!clean || !this.isConfigPath(clean)) return false;
+    if (!await adapter.exists(clean)) return false;
+    try {
+      if (typeof adapter.rmdir === 'function') {
+        await adapter.rmdir(clean, true);
+        return true;
+      }
+    } catch { /* Fallback to recursive manual deletion below */ }
+    if (typeof adapter.list !== 'function' || typeof adapter.remove !== 'function') return false;
+    const walkRemove = async dir => {
+      let listed;
+      try { listed = await adapter.list(dir); } catch { return; }
+      for (const f of listed?.files || []) {
+        try { await adapter.remove(normalizePath(f)); } catch { /* Ignore */ }
+      }
+      for (const sub of listed?.folders || []) {
+        await walkRemove(normalizePath(sub));
+      }
+      try { if (typeof adapter.rmdir === 'function') await adapter.rmdir(dir, false); } catch { /* Ignore */ }
+    };
+    await walkRemove(clean);
+    return true;
+  }
+
+  detachPluginTrackedRecords(scope, pluginId) {
+    const cfgDir = this.configDir();
+    if (!cfgDir || !scope || !pluginId) return 0;
+    const prefix = `${cfgDir}/plugins/${pluginId}/`;
+    let count = 0;
+    for (const entry of this.tracked) {
+      if (entry.account === this.account && entry.scopeId === scope.folder.id && !entry.detached && entry.path.startsWith(prefix)) {
+        entry.detached = true;
+        count++;
+      }
+    }
+    if (count > 0) this.saveTracked();
+    return count;
+  }
+
+  async reconcileLocalPluginUninstalls(scope, signal) {
+    const uninstalled = new Set();
+    if (!this.settings.syncConfig || !scope || !this.api) return uninstalled;
+    const cfgDir = this.configDir();
+    const selfId = this.selfPluginId();
+    if (!cfgDir) return uninstalled;
+
+    let localEnabled = null;
+    const communityPath = `${cfgDir}/community-plugins.json`;
+    try {
+      if (await this.localPathExists(communityPath)) {
+        const raw = await this.app.vault.adapter.readBinary(communityPath);
+        const parsed = parsePluginIdList(new Uint8Array(raw));
+        if (parsed) localEnabled = new Set(parsed);
+      }
+    } catch { /* Ignore unreadable community-plugins.json */ }
+
+    const trackedPluginIds = new Set();
+    const prefix = `${cfgDir}/plugins/`;
+    for (const entry of this.tracked) {
+      if (entry.account !== this.account || entry.scopeId !== scope.folder.id || entry.detached) continue;
+      if (!entry.path.startsWith(prefix)) continue;
+      const pid = pluginIdFromConfigPath(entry.path, cfgDir);
+      if (!pid || pid.toLowerCase() === selfId.toLowerCase()) continue;
+      const tail = entry.path.slice(prefix.length + pid.length + 1);
+      if (tail === 'manifest.json' || tail === 'main.js') {
+        trackedPluginIds.add(pid);
+      }
+    }
+
+    for (const pid of trackedPluginIds) {
+      signal?.throwIfAborted();
+      if (localEnabled && localEnabled.has(pid)) continue;
+      const hasManifest = await this.localPathExists(`${cfgDir}/plugins/${pid}/manifest.json`);
+      const hasMain = await this.localPathExists(`${cfgDir}/plugins/${pid}/main.js`);
+      if (hasManifest || hasMain) continue;
+
+      // Plugin was previously synced on this device, removed from community-plugins.json, and uninstalled from disk.
+      uninstalled.add(pid);
+      this.recentUninstalledPlugins.add(pid);
+      this.detachPluginTrackedRecords(scope, pid);
+
+      const pluginRel = `${cfgDir}/plugins/${pid}`;
+      if (typeof this.api.resolveFolderPath === 'function' && typeof this.api.trashFile === 'function') {
+        try {
+          this.clearNegativeCloudFolderCache(pluginRel);
+          const folderId = await this.api.resolveFolderPath(scope.folder, pluginRel, this.cloudFolderCache, this.cloudFolderPending, signal);
+          if (folderId) {
+            await this.api.trashFile(folderId, signal);
+            this.cloudFolderCache.delete(pluginRel);
+            this.addSyncLog('update', `Uninstalled plugin "${pid}" -> moved cloud plugin folder to Drive Trash`);
+          }
+        } catch (err) {
+          this.addSyncLog('error', `Failed to trash uninstalled plugin "${pid}" on Drive: ${err?.message || err}`);
+        }
+      }
+    }
+    return uninstalled;
+  }
+
   async syncCloudCommunityPlugins(scope, signal) {
     const cfgDir = this.configDir();
     if (!cfgDir || !scope || !this.api) return false;
@@ -4085,44 +4222,76 @@ class DriveOnClick extends Plugin {
     const communityPath = `${cfgDir}/community-plugins.json`;
     const localEntry = await this.getLocalEntry(communityPath);
     if (!localEntry) {
-      await this.openOrTrack(remoteFile, communityPath, scope, signal, null, { fastLargeCheck: true });
+      const createdRec = await this.openOrTrack(remoteFile, communityPath, scope, signal, null, { fastLargeCheck: true });
+      try {
+        const raw = await this.app.vault.adapter.readBinary(communityPath);
+        const ids = parsePluginIdList(new Uint8Array(raw));
+        if (ids && createdRec) {
+          createdRec.lastPluginIds = ids;
+          this.saveTracked();
+        }
+      } catch { /* Non-fatal */ }
       return true;
     }
 
     const localBytes = await this.readLocalBytes(localEntry);
     const localHash = sum(localBytes);
-    if (remoteFile.md5Checksum && remoteFile.md5Checksum === localHash) return false;
+    const existingRec = this.record(remoteFile.id);
+    const localModified = Boolean(existingRec && !existingRec.detached && existingRec.scopeId === scope.folder.id && localHash !== existingRec.localHash);
+
+    // If the user just modified local community-plugins.json (e.g. uninstalled/disabled a plugin), do not clobber with stale cloud data.
+    if (localModified) return false;
+    if (remoteFile.md5Checksum && remoteFile.md5Checksum === localHash) {
+      if (existingRec && !existingRec.lastPluginIds) {
+        existingRec.lastPluginIds = parsePluginIdList(localBytes) || undefined;
+        this.saveTracked();
+      }
+      return false;
+    }
 
     const remoteBytes = await this.api.download(remoteFile, signal);
     const remoteHash = sum(remoteBytes);
     if (remoteHash === localHash) return false;
 
-    const merged = mergeCommunityPluginsBytes(localBytes, remoteBytes);
-    if (!merged) return false;
+    let nextBytes;
+    let nextIds;
+    if (existingRec && !existingRec.detached && existingRec.scopeId === scope.folder.id) {
+      // Local was unmodified since last sync -> adopt cloud community-plugins.json directly so remote disables/uninstalls propagate!
+      nextIds = parsePluginIdList(remoteBytes);
+      if (!nextIds) return false;
+      nextBytes = remoteBytes;
+    } else {
+      // First-time alignment on a new device -> 3-way merge (excluding any locally uninstalled plugins).
+      const merged = mergeCommunityPluginsBytes(localBytes, remoteBytes, existingRec?.lastPluginIds, this.recentUninstalledPlugins);
+      if (!merged) return false;
+      nextBytes = merged.bytes;
+      nextIds = merged.ids;
+    }
 
-    const mergedHash = sum(merged.bytes);
-    if (mergedHash === localHash) return false;
+    const nextHash = sum(nextBytes);
+    if (nextHash === localHash) return false;
 
-    await this.app.vault.adapter.writeBinary(communityPath, toArrayBuffer(merged.bytes));
+    await this.app.vault.adapter.writeBinary(communityPath, toArrayBuffer(nextBytes));
     const refreshed = await this.getLocalEntry(communityPath);
-    const rec = this.record(remoteFile.id) || {};
+    const rec = existingRec || {};
     Object.assign(rec, {
       account: this.account,
       id: remoteFile.id,
       resourceKey: remoteFile.resourceKey || '',
       path: communityPath,
       scopeId: scope.folder.id,
-      localHash: mergedHash,
+      localHash: nextHash,
       localMtime: refreshed?.stat?.mtime || Date.now(),
-      localSize: refreshed?.stat?.size ?? merged.bytes.byteLength,
+      localSize: refreshed?.stat?.size ?? nextBytes.byteLength,
       driveRevision: signature(remoteFile),
+      lastPluginIds: nextIds,
       pending: false,
       detached: false,
       conflict: null,
     });
-    if (!this.record(remoteFile.id)) this.tracked.push(rec);
+    if (!existingRec) this.tracked.push(rec);
     this.saveTracked();
-    this.addSyncLog('update', `Reconciled community-plugins.json from Google Drive (${merged.ids.length} plugins)`);
+    this.addSyncLog('update', `Reconciled community-plugins.json from Google Drive (${nextIds.length} plugins)`);
     return true;
   }
 
@@ -4192,7 +4361,7 @@ class DriveOnClick extends Plugin {
   }
 
   async applySyncedPluginStates(tracker, forceReconcile = false) {
-    const summary = { downloaded: [], enabled: [], disabled: [], reloaded: [], failed: [] };
+    const summary = { downloaded: [], enabled: [], disabled: [], uninstalled: [], reloaded: [], failed: [] };
     if (!this.settings.syncConfig) return summary;
     const cfgDir = this.configDir();
     if (!cfgDir) return summary;
@@ -4212,18 +4381,19 @@ class DriveOnClick extends Plugin {
     try {
       if (await this.localPathExists(communityPath)) {
         const raw = await this.app.vault.adapter.readBinary(communityPath);
-        const parsed = JSON.parse(utf8Decode(new Uint8Array(raw)));
-        if (Array.isArray(parsed)) {
-          desiredIds = parsed.filter(id => typeof id === 'string' && id.trim());
-        }
+        const parsed = parsePluginIdList(new Uint8Array(raw));
+        if (parsed) desiredIds = parsed;
       }
     } catch { /* Ignore unreadable community-plugins.json */ }
+
+    const trashedIds = tracker?.trashedPluginIds instanceof Set ? tracker.trashedPluginIds : new Set();
 
     // Check if any plugin listed in community-plugins.json is missing from local disk (even if Changes API skipped older uploads!)
     const missingPluginIds = [];
     if (Array.isArray(desiredIds)) {
       for (const id of desiredIds) {
         if (id.toLowerCase() === selfId.toLowerCase()) continue;
+        if (this.recentUninstalledPlugins.has(id)) continue;
         const hasManifest = await this.localPathExists(`${cfgDir}/plugins/${id}/manifest.json`);
         const hasMain = await this.localPathExists(`${cfgDir}/plugins/${id}/main.js`);
         if (!hasManifest || !hasMain) {
@@ -4236,6 +4406,7 @@ class DriveOnClick extends Plugin {
       forceReconcile ||
       tracker?.communityPluginsChanged ||
       tracker?.changedPluginIds?.size ||
+      trashedIds.size ||
       missingPluginIds.length
     );
     if (!shouldCheckPlugins) return summary;
@@ -4346,11 +4517,66 @@ class DriveOnClick extends Plugin {
       }
     }
 
-    if (summary.downloaded.length || summary.enabled.length || summary.disabled.length || summary.reloaded.length) {
+    // 3. Remove local plugin folders that were uninstalled (trashed) on another device!
+    if (scope && this.api && Array.isArray(desiredIds)) {
+      const desiredSet = new Set(desiredIds);
+      desiredSet.add(selfId);
+      const candidateUninstallIds = new Set(trashedIds);
+      if (forceReconcile || tracker?.communityPluginsChanged) {
+        const prefix = `${cfgDir}/plugins/`;
+        for (const entry of this.tracked) {
+          if (entry.account !== this.account || entry.scopeId !== scope.folder.id || entry.detached) continue;
+          if (!entry.path.startsWith(prefix)) continue;
+          const pid = pluginIdFromConfigPath(entry.path, cfgDir);
+          if (pid && !desiredSet.has(pid) && pid.toLowerCase() !== selfId.toLowerCase()) {
+            candidateUninstallIds.add(pid);
+          }
+        }
+      }
+      for (const id of candidateUninstallIds) {
+        if (id.toLowerCase() === selfId.toLowerCase() || desiredSet.has(id)) continue;
+        const pluginRel = `${cfgDir}/plugins/${id}`;
+        let stillOnDrive = true;
+        if (trashedIds.has(id)) {
+          stillOnDrive = false;
+        } else if (typeof this.api.resolveFolderPath === 'function') {
+          try {
+            this.cloudFolderCache.delete(pluginRel);
+            this.clearNegativeCloudFolderCache(`${cfgDir}/plugins`);
+            const fid = await this.api.resolveFolderPath(scope.folder, pluginRel, this.cloudFolderCache, this.cloudFolderPending, this.controller.signal);
+            stillOnDrive = Boolean(fid);
+          } catch {
+            stillOnDrive = true;
+          }
+        }
+        if (stillOnDrive) continue;
+        try {
+          if (isPluginRunning(id) && typeof pm.disablePlugin === 'function') {
+            await pm.disablePlugin(id);
+            enabledSet?.delete(id);
+            if (!summary.disabled.includes(id)) summary.disabled.push(id);
+          }
+          this.detachPluginTrackedRecords(scope, id);
+          if (await this.removeLocalConfigFolder(pluginRel)) {
+            summary.uninstalled.push(id);
+            this.addSyncLog('update', `Uninstalled plugin "${id}" (removed on another device)`);
+          }
+        } catch (err) {
+          this.addSyncLog('error', `Failed to remove uninstalled plugin "${id}": ${err?.message || err}`);
+          summary.failed.push(id);
+        }
+      }
+      if (summary.uninstalled.length && typeof pm.loadManifests === 'function') {
+        try { await pm.loadManifests(); } catch { /* Best effort */ }
+      }
+    }
+
+    if (summary.downloaded.length || summary.enabled.length || summary.disabled.length || summary.uninstalled.length || summary.reloaded.length) {
       const msgParts = [];
       if (summary.downloaded.length) msgParts.push(`installed ${summary.downloaded.join(', ')}`);
       if (summary.enabled.length) msgParts.push(`enabled ${summary.enabled.join(', ')}`);
       if (summary.disabled.length) msgParts.push(`disabled ${summary.disabled.join(', ')}`);
+      if (summary.uninstalled.length) msgParts.push(`uninstalled ${summary.uninstalled.join(', ')}`);
       if (summary.reloaded.length) msgParts.push(`reloaded ${summary.reloaded.join(', ')}`);
       this.addSyncLog('ok', `Live-synced plugins: ${msgParts.join('; ')}`);
     }
@@ -4362,6 +4588,7 @@ class DriveOnClick extends Plugin {
     if (applied.downloaded?.length) parts.push(`installed ${applied.downloaded.join(', ')}`);
     if (applied.enabled?.length) parts.push(`enabled ${applied.enabled.join(', ')}`);
     if (applied.disabled?.length) parts.push(`disabled ${applied.disabled.join(', ')}`);
+    if (applied.uninstalled?.length) parts.push(`uninstalled ${applied.uninstalled.join(', ')}`);
     if (applied.reloaded?.length) parts.push(`reloaded ${applied.reloaded.join(', ')}`);
     if (parts.length && !tracker.otherConfigChanged) {
       return `Plugins synced live (${parts.join('; ')}).`;
@@ -4934,7 +5161,12 @@ class DriveOnClick extends Plugin {
     });
     if (!existingById) this.tracked.push(record);
 
-    if (localHash === remoteHash) return 'aligned';
+    if (localHash === remoteHash) {
+      if (isCommunityPluginsRelPath(localFile.path, this.configDir())) {
+        record.lastPluginIds = parsePluginIdList(localBytes) || record.lastPluginIds;
+      }
+      return 'aligned';
+    }
     if (!remoteBytes) remoteBytes = await this.api.download(cloudFile, signal);
     if (isCommunityPluginsRelPath(localFile.path, this.configDir())) {
       const mergedState = await this.tryMergeCommunityPlugins(record, localFile, localBytes, cloudFile, remoteBytes, scope, signal);
@@ -4945,7 +5177,7 @@ class DriveOnClick extends Plugin {
   }
 
   async tryMergeCommunityPlugins(record, localFile, localBytes, cloudFile, remoteBytes, scope, signal) {
-    const merged = mergeCommunityPluginsBytes(localBytes, remoteBytes);
+    const merged = mergeCommunityPluginsBytes(localBytes, remoteBytes, record?.lastPluginIds, this.recentUninstalledPlugins);
     if (!merged) return null;
     const localHash = sum(localBytes);
     const remoteHash = sum(remoteBytes);
@@ -4965,6 +5197,7 @@ class DriveOnClick extends Plugin {
     }
 
     const refreshedLocal = await this.getLocalEntry(localFile.path);
+    record.lastPluginIds = merged.ids;
     this.accept(record, finalCloud, mergedHash, refreshedLocal || localFile);
     this.addSyncLog('update', `Auto-merged community-plugins.json (${merged.ids.length} plugins enabled)`);
     return localChangedByMerge ? 'pulled' : 'pushed';
@@ -5230,12 +5463,18 @@ class DriveOnClick extends Plugin {
         return 'conflict';
       }
       const refreshedLocal = await this.getLocalEntry(record.path);
+      if (isCommunityList) {
+        record.lastPluginIds = parsePluginIdList(remote) || record.lastPluginIds;
+      }
       this.accept(record, file, remoteHash, refreshedLocal || local);
       this.addSyncLog('update', `Pulled cloud update: ${record.path}`);
       return 'pulled';
     }
 
     const updated = await this.push(record, driveRevision, local, bytes, scope, signal);
+    if (isCommunityPluginsRelPath(record.path, this.configDir())) {
+      record.lastPluginIds = parsePluginIdList(bytes) || record.lastPluginIds;
+    }
     this.accept(record, updated, localHash, local);
     this.addSyncLog('upload', `Pushed local update: ${record.path}`);
     return 'pushed';
@@ -5622,7 +5861,22 @@ class DriveOnClick extends Plugin {
     for (const ch of changes) {
       const file = ch.file;
       if (ch.removed || !file || file.trashed) {
-        if (ch.fileId) latestChangeById.delete(ch.fileId);
+        if (ch.fileId) {
+          latestChangeById.delete(ch.fileId);
+          if (this.settings.syncConfig) {
+            const rec = this.record(ch.fileId);
+            if (rec && !rec.detached && rec.scopeId === scope.folder.id) {
+              const pid = pluginIdFromConfigPath(rec.path, cfgDir);
+              if (pid && pid.toLowerCase() !== this.selfPluginId().toLowerCase()) {
+                stats.trashedPluginIds?.add(pid);
+              }
+            } else if (file?.mimeType === FOLDER_MIME && file.name && this.cloudFolderCache.get(`${cfgDir}/plugins/${file.name}`) === file.id) {
+              if (file.name.toLowerCase() !== this.selfPluginId().toLowerCase()) {
+                stats.trashedPluginIds?.add(file.name);
+              }
+            }
+          }
+        }
         continue;
       }
       if (file.mimeType === FOLDER_MIME || file.shortcutDetails) continue;
@@ -5796,9 +6050,16 @@ class DriveOnClick extends Plugin {
         communityPluginsChanged: false,
         otherConfigChanged: false,
         changedPluginIds: new Set(),
+        trashedPluginIds: new Set(),
       };
       let problem = '';
       this.updateStatusBar('syncing', 'Syncing…');
+      this.recentUninstalledPlugins.clear();
+      if (this.settings.syncConfig) {
+        try {
+          await this.reconcileLocalPluginUninstalls(scope, signal);
+        } catch { /* Non-fatal uninstall propagation */ }
+      }
 
       if (scope.changesToken && typeof this.api.listChanges === 'function') {
         try {
@@ -5950,14 +6211,14 @@ class DriveOnClick extends Plugin {
       }
       this.syncDetail = '';
       this.refreshViews();
-      if (stats.configUpdated > 0) {
-        const applied = await this.applySyncedPluginStates(stats);
+      if (stats.configUpdated > 0 || stats.trashedPluginIds.size > 0) {
+        const applied = await this.applySyncedPluginStates(stats, Boolean(manual));
         const msg = this.formatPluginApplyNotice(stats, applied);
         this.addSyncLog('info', msg);
         new Notice(msg);
       } else if (this.settings.syncConfig) {
         const applied = await this.applySyncedPluginStates(stats, Boolean(manual));
-        const anyPluginAction = applied.downloaded.length || applied.enabled.length || applied.disabled.length || applied.reloaded.length;
+        const anyPluginAction = applied.downloaded.length || applied.enabled.length || applied.disabled.length || applied.uninstalled.length || applied.reloaded.length;
         if (anyPluginAction) {
           new Notice(this.formatPluginApplyNotice(stats, applied));
         } else if (manual) {
