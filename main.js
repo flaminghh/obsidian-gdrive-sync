@@ -4061,6 +4061,71 @@ class DriveOnClick extends Plugin {
     }
   }
 
+  clearNegativeCloudFolderCache(relPath) {
+    const segments = String(relPath || '').split('/').filter(Boolean);
+    let cur = '';
+    for (const seg of segments) {
+      cur = cur ? `${cur}/${seg}` : seg;
+      if (!this.cloudFolderCache.get(cur)) this.cloudFolderCache.delete(cur);
+    }
+  }
+
+  async syncCloudCommunityPlugins(scope, signal) {
+    const cfgDir = this.configDir();
+    if (!cfgDir || !scope || !this.api) return false;
+    if (typeof this.api.resolveFolderPath !== 'function' || typeof this.api.findChild !== 'function') return false;
+
+    this.clearNegativeCloudFolderCache(cfgDir);
+    const cfgFolderId = await this.api.resolveFolderPath(scope.folder, cfgDir, this.cloudFolderCache, this.cloudFolderPending, signal);
+    if (!cfgFolderId) return false;
+
+    const remoteFile = await this.api.findChild(cfgFolderId, 'community-plugins.json', false, signal);
+    if (!remoteFile || remoteFile.trashed || remoteFile.capabilities?.canDownload === false) return false;
+
+    const communityPath = `${cfgDir}/community-plugins.json`;
+    const localEntry = await this.getLocalEntry(communityPath);
+    if (!localEntry) {
+      await this.openOrTrack(remoteFile, communityPath, scope, signal, null, { fastLargeCheck: true });
+      return true;
+    }
+
+    const localBytes = await this.readLocalBytes(localEntry);
+    const localHash = sum(localBytes);
+    if (remoteFile.md5Checksum && remoteFile.md5Checksum === localHash) return false;
+
+    const remoteBytes = await this.api.download(remoteFile, signal);
+    const remoteHash = sum(remoteBytes);
+    if (remoteHash === localHash) return false;
+
+    const merged = mergeCommunityPluginsBytes(localBytes, remoteBytes);
+    if (!merged) return false;
+
+    const mergedHash = sum(merged.bytes);
+    if (mergedHash === localHash) return false;
+
+    await this.app.vault.adapter.writeBinary(communityPath, toArrayBuffer(merged.bytes));
+    const refreshed = await this.getLocalEntry(communityPath);
+    const rec = this.record(remoteFile.id) || {};
+    Object.assign(rec, {
+      account: this.account,
+      id: remoteFile.id,
+      resourceKey: remoteFile.resourceKey || '',
+      path: communityPath,
+      scopeId: scope.folder.id,
+      localHash: mergedHash,
+      localMtime: refreshed?.stat?.mtime || Date.now(),
+      localSize: refreshed?.stat?.size ?? merged.bytes.byteLength,
+      driveRevision: signature(remoteFile),
+      pending: false,
+      detached: false,
+      conflict: null,
+    });
+    if (!this.record(remoteFile.id)) this.tracked.push(rec);
+    this.saveTracked();
+    this.addSyncLog('update', `Reconciled community-plugins.json from Google Drive (${merged.ids.length} plugins)`);
+    return true;
+  }
+
   async pullMissingPluginFromDrive(scope, pluginId, signal) {
     const cfgDir = this.configDir();
     const selfId = this.selfPluginId();
@@ -4068,17 +4133,17 @@ class DriveOnClick extends Plugin {
     if (!this.api || typeof this.api.resolveFolderPath !== 'function') return 0;
 
     const pluginRel = `${cfgDir}/plugins/${pluginId}`;
-    if (!this.cloudFolderCache.get(pluginRel)) this.cloudFolderCache.delete(pluginRel);
+    this.clearNegativeCloudFolderCache(pluginRel);
     const folderId = await this.api.resolveFolderPath(scope.folder, pluginRel, this.cloudFolderCache, this.cloudFolderPending, signal);
     if (!folderId) {
       this.addSyncLog('info', `Plugin "${pluginId}" is enabled in community-plugins.json but not yet uploaded on Google Drive.`);
       return 0;
     }
 
-    // Recursively list and download all syncable files inside this plugin folder
+    // Recursively list all syncable files inside this plugin folder, then download concurrently
     const queue = [{ id: folderId, rel: pluginRel }];
     const visited = new Set([folderId]);
-    let downloaded = 0;
+    const filesToDownload = [];
 
     while (queue.length) {
       const folder = queue.pop();
@@ -4096,13 +4161,28 @@ class DriveOnClick extends Plugin {
             }
           } else if (!f.shortcutDetails && isSyncableConfigRelPath(childRel, cfgDir, selfId) && isSyncableCloudConfigFile(f)) {
             if (!await this.localPathExists(childRel)) {
-              await this.openOrTrack(f, childRel, scope, signal, null, { fastLargeCheck: true });
-              downloaded++;
+              filesToDownload.push({ file: f, rel: childRel });
             }
           }
         }
         page = res.nextPageToken || '';
       } while (page);
+    }
+
+    let downloaded = 0;
+    if (filesToDownload.length) {
+      this.beginBatch();
+      try {
+        await runConcurrentPool(filesToDownload, this.downloadConcurrency(), signal, async item => {
+          await this.openOrTrack(item.file, item.rel, scope, signal, null, {
+            deferSaveTracked: true,
+            fastLargeCheck: true,
+          });
+          downloaded++;
+        });
+      } finally {
+        this.endBatch();
+      }
     }
 
     if (downloaded > 0) {
@@ -4116,6 +4196,15 @@ class DriveOnClick extends Plugin {
     if (!this.settings.syncConfig) return summary;
     const cfgDir = this.configDir();
     if (!cfgDir) return summary;
+
+    const scope = this.scope();
+    if (forceReconcile && scope && this.api) {
+      try {
+        if (await this.syncCloudCommunityPlugins(scope, this.controller.signal)) {
+          if (tracker) tracker.communityPluginsChanged = true;
+        }
+      } catch { /* Best-effort cloud community-plugins reconciliation */ }
+    }
 
     const selfId = this.selfPluginId();
     const communityPath = `${cfgDir}/community-plugins.json`;
@@ -4151,7 +4240,6 @@ class DriveOnClick extends Plugin {
     );
     if (!shouldCheckPlugins) return summary;
 
-    const scope = this.scope();
     if (missingPluginIds.length && scope && this.api) {
       for (const id of missingPluginIds) {
         try {
@@ -5370,6 +5458,17 @@ class DriveOnClick extends Plugin {
       downloadBytes += Number(cld.file.size || 0);
     }
 
+    // Prioritize .obsidian/ config & plugins (community-plugins.json first) so plugins sync within seconds before large note sets.
+    const cfgPriority = rel => (
+      isCommunityPluginsRelPath(rel, cfgDir) ? 0
+        : isConfigRelPath(rel, cfgDir) ? 1
+          : 2
+    );
+    const byConfigFirst = (a, b) => cfgPriority(a.rel) - cfgPriority(b.rel);
+    both.sort(byConfigFirst);
+    toUpload.sort(byConfigFirst);
+    toDownload.sort(byConfigFirst);
+
     return {
       api: cloud.api,
       scope,
@@ -5498,6 +5597,11 @@ class DriveOnClick extends Plugin {
         );
         this.refreshViews();
       } else {
+        if (res.configUpdated > 0 && scope === this.scope() && !this.controller.signal.aborted) {
+          try {
+            res.pluginsApplied = await this.applySyncedPluginStates(res);
+          } catch { /* Non-fatal on canceled full sync */ }
+        }
         this.updateStatusBar('idle', '');
       }
       return res;
