@@ -12,7 +12,7 @@ Cross-platform (**Windows, macOS, Linux, Android, and iOS/iPadOS**) bidirectiona
 - **Data-safety first**:
   - Never auto-deletes local or cloud files.
   - Backs up previous local Markdown notes to `_history/` before applying a newer cloud revision (excluded from upload).
-  - Preserves both versions (`[Drive Conflict <hash>]`) whenever both sides were modified concurrently, with a touch-friendly conflict modal.
+  - Preserves both versions (`[Drive Conflict <hash>]`) whenever both sides were modified concurrently, with an interactive conflict center featuring inline diffs (including `.obsidian/` config files), one-click **Keep local (upload to Drive)** or **Use cloud (overwrite local)** resolution, and optional conflict-copy cleanup accessible directly from the status bar menu, Sync activity log, Settings, Drive panel, and Command Palette.
 
 ---
 
